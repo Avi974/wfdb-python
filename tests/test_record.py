@@ -316,6 +316,7 @@ class TestRecord:
             os.path.join(temp_path, "mixedsignals"),
             smooth_frames=False,
         )
+        _assert_same_checksums(record, record_write)
         assert record == record_write
 
     def test_unique_samps_per_frame_e_p_signal(self, temp_path):
@@ -801,6 +802,7 @@ class TestRecord:
         # The stored C reference predates WFDB 10.7 and truncates frame means.
         # Nearest-integer smoothing can differ by one digital unit.
         assert np.all(np.abs(sig - sig_target) <= 1)
+        _assert_same_checksums(record, record_write)
         assert record.__eq__(record_write)
 
     def test_4b(self, source, temp_path):
@@ -1737,6 +1739,36 @@ class TestSignal:
         expected_gain = (2147483647 - (-32768)) / abs(base_value)
         np.testing.assert_allclose(record.adc_gain[0], expected_gain, rtol=1e-3)
 
+    @pytest.mark.parametrize("sign", [1, -1])
+    def test_minimum_within_one_step_of_zero(self, tmp_path, sign):
+        """A minimum close to 0 is neither lost nor out of range."""
+        # One step of format 212 over this range is about 0.000244
+        p_signal = np.array([[sign * 0.0002], [0.5], [1.0]])
+
+        wfdb.wrsamp(
+            "small_minimum",
+            fs=250,
+            units=["mV"],
+            sig_name=["I"],
+            p_signal=p_signal,
+            fmt=["212"],
+            write_dir=str(tmp_path),
+        )
+        wfdb.write_signals(
+            tmp_path / "small_minimum_signals",
+            p_signal,
+            fs=250,
+            kind="physical",
+            formats="212",
+            channel_names=["I"],
+            units=["mV"],
+        )
+
+        for name in ("small_minimum", "small_minimum_signals"):
+            record = wfdb.read_record(tmp_path / name, layout="uniform")
+            values = np.ma.filled(record.signals.values, np.nan)
+            np.testing.assert_allclose(values, p_signal, atol=1 / 4000)
+
     def test_adc_gain_min_boundary(self, temp_path):
         """Exercise the MIN_I32 clamp path.
 
@@ -1961,6 +1993,18 @@ class TestWrDatFile:
         assert written == _pack_reference(fmt, [1, -2, 5, 3, -4, -6])
 
 
+def _assert_same_checksums(record, record_write):
+    """Check that checksums agree modulo 65536, then compare the rest.
+
+    Some sample records declare unsigned checksums, which are rewritten as
+    signed 16-bit integers.
+    """
+    assert [c % 65536 for c in record.checksum] == [
+        c % 65536 for c in record_write.checksum
+    ]
+    record_write.checksum = record.checksum
+
+
 class TestChecksumHelpers:
     """Direct tests for the WFDB checksum helpers."""
 
@@ -1971,12 +2015,13 @@ class TestChecksumHelpers:
             ([0], 0),
             ([100, -25, 5], 80),
             ([30000, 30000, 10000], 4464),
-            ([-1], 65535),
-            ([-70000, -1], 61071),
+            ([-1], -1),
+            ([-70000, -1], -4465),
+            ([32767, 1], -32768),
         ],
     )
     def test_checksum_single_channel(self, values, expected):
-        """Wrap-around, negative sums, and empty channels return a Python int."""
+        """Sums wrap to signed 16-bit integers, and are Python ints."""
         result = wfdb.io._signal._checksum(np.array(values, dtype=np.int64))
         assert type(result) is int
         assert result == expected
@@ -1996,7 +2041,7 @@ class TestChecksumHelpers:
         expected = [wfdb.io._signal._checksum(col) for col in signal.T]
         assert result == expected
         assert all(type(c) is int for c in result)
-        assert result == [34464, 31072, 0]
+        assert result == [-31072, 31072, 0]
 
     def test_checksums_empty_signal(self):
         """A 2-D signal with zero samples produces zero checksums per channel."""

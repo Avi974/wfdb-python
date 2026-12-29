@@ -232,12 +232,14 @@ def plot_items(
     Examples
     --------
     >>> import wfdb
-    >>> record = wfdb.rdrecord('100', pn_dir='mitdb', sampto=3000)
-    >>> ann = wfdb.rdann('100', 'atr', pn_dir='mitdb', sampto=3000)
+    >>> record = wfdb.read_record("physionet://mitdb/1.0.0/100",
+    ...                           layout="uniform", stop=3000)
+    >>> ann = wfdb.read_annotations("physionet://mitdb/1.0.0/100.atr", stop=3000)
 
-    >>> wfdb.plot_items(signal=record.p_signal,
+    >>> units = [channel.logical.units for channel in record.metadata.channels]
+    >>> wfdb.plot_items(signal=record.signals.values,
     ...                 ann_samp=[ann.sample, ann.sample],
-    ...                 fs=record.fs, sig_units=record.units,
+    ...                 fs=record.metadata.fs, sig_units=units,
     ...                 title='MIT-BIH Record 100', time_units='seconds',
     ...                 figsize=(10, 4), ecg_grids='all')
 
@@ -952,8 +954,10 @@ def plot_wfdb(
     Examples
     --------
     >>> import wfdb
-    >>> record = wfdb.rdrecord('100', pn_dir='mitdb', sampto=3000)
-    >>> annotation = wfdb.rdann('100', 'atr', pn_dir='mitdb', sampto=3000)
+    >>> record = wfdb.read_record("physionet://mitdb/1.0.0/100",
+    ...                           layout="uniform", stop=3000)
+    >>> annotation = wfdb.read_annotations("physionet://mitdb/1.0.0/100.atr",
+    ...                                    stop=3000)
 
     >>> wfdb.plot_wfdb(record=record, annotation=annotation, plot_sym=True,
     ...                time_units='seconds', title='MIT-BIH Record 100',
@@ -1266,14 +1270,19 @@ def _get_wfdb_plot_items(record, annotation, plot_sym, plot_aux=False):
     # Get annotation attributes
     if annotation:
         # Get channels
-        ann_chans = set(annotation.chan)
-        n_ann_chans = max(ann_chans) + 1
+        chan = annotation.chan
+        if chan is None:
+            # write_annotations also puts annotations without channels on channel 0
+            chan = np.zeros(len(annotation.sample), dtype="int")
+        ann_chans = set(chan)
+        # There are no annotation channels if the annotation is empty
+        n_ann_chans = max(ann_chans, default=-1) + 1
 
         # Indices for each channel
         chan_inds = n_ann_chans * [np.empty(0, dtype="int")]
 
-        for chan in ann_chans:
-            chan_inds[chan] = np.where(annotation.chan == chan)[0]
+        for ch in ann_chans:
+            chan_inds[ch] = np.where(chan == ch)[0]
 
         ann_samp = [annotation.sample[ci] for ci in chan_inds]
 

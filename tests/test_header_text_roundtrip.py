@@ -14,7 +14,11 @@ from wfdb.io.archive import WFDBArchive
 
 @pytest.mark.parametrize("source", ["local", "cloud", "archive"])
 def test_unicode_header_round_trip(tmp_path, source):
-    """UTF-8 labels and comments survive every supported destination."""
+    """UTF-8 labels and comments survive every supported destination.
+
+    Comments are written directly after the "#", and the reader removes one
+    space after it, so a comment that starts with a space loses that space.
+    """
     data = wfdb.read_record(
         "sample-data/100", kind="physical", layout="uniform", stop=4
     )
@@ -96,7 +100,7 @@ def test_comments_keep_edge_spaces_and_hashes_with_crlf(tmp_path):
     )
     header = wfdb.read_header(path)
     assert header.signals[0].name == "I"
-    assert header.comments == ("#hash", " leading space ", "trailing space  ")
+    assert header.comments == (" #hash", "  leading space ", " trailing space  ")
 
 
 @pytest.mark.parametrize(
@@ -114,7 +118,7 @@ def test_non_line_break_characters_do_not_split_comments(tmp_path, comment, enco
         b"rec 1 250 2\nrec.dat 16 200/mV 16 0 0 0 0 I\n"
         + ("# " + comment + "\n").encode(encoding)
     )
-    assert wfdb.read_header(tmp_path / "rec").comments == (comment,)
+    assert wfdb.read_header(tmp_path / "rec").comments == (" " + comment,)
 
 
 def test_unicode_separator_in_signal_name_does_not_split_line(tmp_path):

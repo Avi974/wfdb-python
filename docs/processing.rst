@@ -1,23 +1,9 @@
 processing
 ==========
 
-The processing subpackage contains signal-processing tools.
-
-The processing APIs that take a ``sig`` argument now accept ``signal=``:
-``normalize_bound``, ``smooth``, ``find_peaks``, ``find_local_peaks``,
-``correct_peaks``, ``shift_peaks``, ``XQRS``, ``xqrs_detect``, and
-``gqrs_detect``. Existing positional calls and ``sig=`` keep working.
-``correct_peaks`` and ``shift_peaks`` also accept ``peak_indices=`` for
-``peak_inds=``. ``compute_hr`` accepts ``qrs_indices=`` and ``n_samples=``;
-``calc_rr`` accepts ``qrs_locations=``; ``bxb`` accepts ``n_frames=`` for the
-record's base-frame length. ``gqrs_detect`` accepts ``digital_signal=`` for
-``d_sig=``. ``XQRS.signal`` and ``XQRS.qrs_indices`` alias its input signal
-and detected indices. Supplying both spellings of one argument raises
-``TypeError``.
-
-``calc_rr`` uses ``qrs_locations`` because its input may be in samples or
-seconds, depending on ``qrs_units``. ``compute_hr`` always takes sample
-indices, so it uses ``qrs_indices``.
+The processing subpackage contains signal-processing tools. The older names
+of some arguments, such as ``sig`` for ``signal``, are listed in
+:doc:`migration`, and the deprecated ``sigavg`` in :doc:`legacy`.
 
 .. py:module:: wfdb.processing
 
@@ -65,10 +51,19 @@ Peaks
 
 .. autofunction:: correct_peaks
 
-Filters
--------
+.. autofunction:: correct_beats
 
-.. autofunction:: sigavg
+Wave Delineation
+----------------
+
+.. autofunction:: delineate
+
+Averaging Beats
+---------------
+
+.. autofunction:: average_beats
+
+.. autoclass:: AverageBeat
 
 QRS Detectors
 -------------
@@ -80,6 +75,12 @@ QRS Detectors
 .. autofunction:: gqrs_detect
 
 
+Blood Pressure Pulse Detectors
+------------------------------
+
+.. autofunction:: wabp_detect
+
+
 Annotation Evaluators
 ---------------------
 
@@ -88,8 +89,6 @@ Annotation Evaluators
 .. autofunction:: compare_annotations
 
 .. autofunction:: benchmark_mitdb
-
-``Comparitor`` remains an alias for ``Comparator`` for existing code.
 
 
 Beat-by-beat Comparison
@@ -113,3 +112,21 @@ Beat-by-beat Comparison
 .. autoclass:: BxbResult
     :members: count, matrix, statistics, rms_rr_error, shutdown_seconds,
               report, line_columns, lines
+
+
+Signal Delay
+------------
+
+.. autofunction:: signal_delay
+
+.. autoclass:: SignalDelay
+
+
+Signal Quality
+--------------
+
+.. autofunction:: signal_quality
+
+.. autoclass:: SignalQuality
+
+.. autoclass:: QualityInterval

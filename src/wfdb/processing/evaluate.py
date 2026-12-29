@@ -4,6 +4,7 @@ from multiprocessing import Pool, cpu_count
 import numpy as np
 
 from wfdb._optional import import_optional
+from wfdb.io.annotation import is_qrs as _is_qrs
 from wfdb.io.annotation import rdann
 from wfdb.io.download import get_record_list
 from wfdb.io.record import rdsamp
@@ -40,16 +41,19 @@ class Comparator:
     >>> import wfdb
     >>> from wfdb import processing
 
-    >>> sig, fields = wfdb.rdsamp('100', pn_dir='mitdb', channels=[0],
-    ...                          sampto=10000)
-    >>> ann_ref = wfdb.rdann('100', 'atr', pn_dir='mitdb', sampto=10000)
-    >>> xqrs = processing.XQRS(sig=sig[:, 0], fs=fields['fs'])
+    >>> record = wfdb.read_record("physionet://mitdb/1.0.0/100",
+    ...                           layout="uniform", channels=[0], stop=10000)
+    >>> signal = record.signals.values[:, 0]
+    >>> fs = record.metadata.fs
+    >>> ann_ref = wfdb.read_annotations("physionet://mitdb/1.0.0/100.atr",
+    ...                                 stop=10000)
+    >>> xqrs = processing.XQRS(signal=signal, fs=fs)
     >>> xqrs.detect(verbose=False)
 
     >>> comparator = processing.Comparator(ann_ref.sample[1:],
-    ...                                    xqrs.qrs_inds,
-    ...                                    int(0.1 * fields['fs']),
-    ...                                    sig[:, 0])
+    ...                                    xqrs.qrs_indices,
+    ...                                    int(0.1 * fs),
+    ...                                    signal)
     >>> comparator.compare()
     >>> comparator.print_summary()
     35 reference annotations, 34 test annotations
@@ -237,13 +241,17 @@ class Comparator:
             # closer to the current reference, keep the test sample
             # for this reference sample.
             else:
-                # Assign the reference-test pair if close enough
+                test_samp_num = closest_samp_num + 1
                 if smallest_samp_diff < self.window_width:
                     self.matching_sample_nums[ref_samp_num] = closest_samp_num
                     last_matched_test_num = closest_samp_num
-                # Increment the starting test sample number to inspect
-                # for the next reference sample.
-                test_samp_num = closest_samp_num + 1
+                else:
+                    # A test annotation beyond the window can still match later,
+                    # even if the next reference is at the same sample as this one.
+                    ref = self.ref_sample[ref_samp_num]
+                    test = self.test_sample[closest_samp_num]
+                    if _sample_difference(ref, test) < 0:
+                        test_samp_num = closest_samp_num
 
             ref_samp_num += 1
 
@@ -463,16 +471,19 @@ def compare_annotations(ref_sample, test_sample, window_width, signal=None):
     >>> import wfdb
     >>> from wfdb import processing
 
-    >>> sig, fields = wfdb.rdsamp('100', pn_dir='mitdb', channels=[0],
-    ...                          sampto=10000)
-    >>> ann_ref = wfdb.rdann('100', 'atr', pn_dir='mitdb', sampto=10000)
-    >>> xqrs = processing.XQRS(sig=sig[:, 0], fs=fields['fs'])
+    >>> record = wfdb.read_record("physionet://mitdb/1.0.0/100",
+    ...                           layout="uniform", channels=[0], stop=10000)
+    >>> signal = record.signals.values[:, 0]
+    >>> fs = record.metadata.fs
+    >>> ann_ref = wfdb.read_annotations("physionet://mitdb/1.0.0/100.atr",
+    ...                                 stop=10000)
+    >>> xqrs = processing.XQRS(signal=signal, fs=fs)
     >>> xqrs.detect(verbose=False)
 
     >>> comparator = processing.compare_annotations(ann_ref.sample[1:],
-    ...                                             xqrs.qrs_inds,
-    ...                                             int(0.1 * fields['fs']),
-    ...                                             sig[:, 0])
+    ...                                             xqrs.qrs_indices,
+    ...                                             int(0.1 * fs),
+    ...                                             signal)
     >>> comparator.plot()
 
     """
@@ -506,23 +517,28 @@ def benchmark_mitdb(detector, verbose=False, print_results=False):
         Dictionary of Comparator objects run on the records, keyed on
         the record names.
     sensitivity : float
-        Aggregate sensitivity.
+        Mean sensitivity across records.
     positive_predictivity : float
-        Aggregate positive_predictivity.
+        Mean positive predictivity across records.
 
     Notes
     -----
-    TODO:
-    - remove non-qrs detections from reference annotations
-    - allow kwargs
+    Only annotations classified as QRS complexes by WFDB are used as
+    reference beats. These include ventricular flutter waves (``!``).
+    Rhythm changes, noise markers and notes are excluded.
+
+    For ANSI/AAMI EC57 beat-by-beat statistics, use :func:`bxb_record`,
+    which excludes episodes of ventricular flutter or fibrillation marked
+    by ``[`` and ``]``.
 
     Examples
     --------
     >>> from wfdb.processing import benchmark_mitdb, xqrs_detect
 
-    >>> comparators, spec, pp = benchmark_mitdb(xqrs_detect)
+    >>> comparators, sensitivity, ppv = benchmark_mitdb(xqrs_detect)
 
     """
+    # TODO: Allow keyword arguments for the detector.
     record_list = get_record_list("mitdb")
     n_records = len(record_list)
 
@@ -531,7 +547,7 @@ def benchmark_mitdb(detector, verbose=False, print_results=False):
 
     # Run detector and compare against reference annotations for all
     # records
-    with Pool(cpu_count() - 1) as p:
+    with Pool(max(cpu_count() - 1, 1)) as p:
         comparators = p.starmap(benchmark_mitdb_record, args)
 
     # Calculate aggregate stats
@@ -574,12 +590,15 @@ def benchmark_mitdb_record(rec, detector, verbose):
 
     """
     sig, fields = rdsamp(rec, pn_dir="mitdb", channels=[0])
-    ann_ref = rdann(rec, pn_dir="mitdb", extension="atr")
+    ann_ref = rdann(
+        rec, pn_dir="mitdb", extension="atr", return_label_elements=["label_store"]
+    )
+    qrs_mask = np.isin(ann_ref.label_store, np.flatnonzero(_is_qrs))
 
     qrs_inds = detector(sig=sig[:, 0], fs=fields["fs"], verbose=verbose)
 
     comparator = compare_annotations(
-        ref_sample=ann_ref.sample[1:],
+        ref_sample=ann_ref.sample[qrs_mask],
         test_sample=qrs_inds,
         window_width=int(0.1 * fields["fs"]),
     )

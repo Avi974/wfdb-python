@@ -1,3 +1,5 @@
+from datetime import date, timedelta
+
 import numpy as np
 import pandas as pd
 from scipy import signal
@@ -6,11 +8,16 @@ from wfdb.io.annotation import Annotation
 from wfdb.processing._api_aliases import keyword_alias
 
 
-def resample_ann(ann_sample, fs, fs_target):
-    """Compute the new annotation indices.
+def resample_ann(ann_sample, fs, fs_target, *, output_length=None):
+    """Round annotation indices to the nearest sample at the target frequency.
 
-    This conversion uses only the sampling frequencies. To keep annotations
-    within a resampled signal, use `resample_singlechan` or `resample_multichan`.
+    An annotation exactly halfway between two samples maps to the later sample.
+    Rounding by frequency alone can place a trailing annotation past the last
+    sample. Pass ``output_length=len(y)`` for a signal `y` returned by `resample_sig`
+    to cap these indices at the last sample.
+
+    For alignment to the actual output grid instead of the sampling frequency
+    ratio, use `resample_singlechan` or `resample_multichan`.
 
     Parameters
     ----------
@@ -20,6 +27,9 @@ def resample_ann(ann_sample, fs, fs_target):
         The starting sampling frequency.
     fs_target : int
         The desired sampling frequency.
+    output_length : int, optional
+        Number of samples in the resampled signal. Must be positive. If omitted,
+        no upper bound is applied.
 
     Returns
     -------
@@ -29,7 +39,17 @@ def resample_ann(ann_sample, fs, fs_target):
     """
     # Applying a rounded ratio first can shift exact sample boundaries down by one.
     scaled = np.asarray(ann_sample, dtype=np.float64) * fs_target
-    return (scaled / fs).astype(np.int64)
+    new_sample = np.floor(scaled / fs + 0.5).astype(np.int64)
+    if output_length is None:
+        return new_sample
+
+    if isinstance(output_length, bool) or not isinstance(
+        output_length, (int, np.integer)
+    ):
+        raise TypeError("output_length must be an integer")
+    if output_length < 1:
+        raise ValueError("output_length must be positive")
+    return np.minimum(new_sample, int(output_length) - 1)
 
 
 def resample_sig(x, fs, fs_target):
@@ -47,9 +67,10 @@ def resample_sig(x, fs, fs_target):
     Returns
     -------
     resampled_x : ndarray
-        Array of the resampled signal values. Samples with a NaN value in
-        `x` within half an output sample spacing (or within one input
-        sample, when upsampling) are NaN.
+        Array of the resampled signal values. Each NaN in `x` marks the nearest
+        output sample as NaN, with ties going to the later sample. When the
+        output spacing is less than two input samples, all output positions
+        less than one input sample away from a NaN are marked.
     resampled_t : ndarray
         Array of the resampled signal locations.
 
@@ -61,6 +82,13 @@ def resample_sig(x, fs, fs_target):
     """
     t = np.arange(x.shape[0]).astype("float64")
 
+    # Use Python scalars so the length calculation cannot overflow a narrow
+    # NumPy rate or round the sample count to single precision.
+    if isinstance(fs, np.number):
+        fs = fs.item()
+    if isinstance(fs_target, np.number):
+        fs_target = fs_target.item()
+
     if fs == fs_target:
         return x, t
 
@@ -70,35 +98,51 @@ def resample_sig(x, fs, fs_target):
 
     # Fill NaN values before resampling. Leading and trailing NaN values take
     # the nearest valid value, since interpolate() leaves leading ones as NaN.
-    nan_mask = np.isnan(x)
+    nan_mask = np.isnan(x).ravel()
     if nan_mask.any():
         x = pd.Series(x.reshape((-1,))).interpolate(limit_direction="both").values
     resampled_x, resampled_t = signal.resample(x, num=new_length, t=t)
     assert resampled_x.shape == resampled_t.shape and resampled_x.shape[0] == new_length
     assert np.all(np.diff(resampled_t) > 0)
 
-    # The filled values aren't real data, so mark output samples with a NaN
-    # input sample within half an output spacing (and at least one input
-    # sample, so neighbours count when upsampling) as NaN again.
+    # Use the actual grid, since new_length can be rounded down.
     if nan_mask.any():
-        half = max(fs / fs_target / 2, 1)
-        n_nan = np.concatenate([[0], np.cumsum(nan_mask.reshape((-1,)))])
-        lo = np.clip(np.floor(resampled_t - half).astype(int) + 1, 0, len(t))
-        hi = np.clip(np.ceil(resampled_t + half).astype(int), 0, len(t))
-        resampled_x[n_nan[hi] - n_nan[lo] > 0] = np.nan
+        if len(t) >= 2 * new_length:
+            # Map gaps like annotations so a midpoint cannot fall between
+            # two open intervals and a trailing gap stays on the last sample.
+            missing = resample_ann(
+                np.flatnonzero(nan_mask), len(t), new_length, output_length=new_length
+            )
+        else:
+            # Check the input samples bracketing each output position. At an
+            # exact input position, consult only that sample, even if the
+            # floating-point timestamp is slightly to one side of it.
+            positions = np.arange(new_length, dtype=np.int64) * len(t)
+            left, remainder = np.divmod(positions, new_length)
+            right = np.minimum(left + (remainder != 0), len(t) - 1)
+            missing = nan_mask[left] | nan_mask[right]
+        resampled_x[missing] = np.nan
 
     return resampled_x, resampled_t
 
 
-def _resample_paired_ann(ann, fs, fs_target, input_length, output_length):
-    """Keep annotations paired with the samples returned by resample_sig."""
+def _resample_paired_ann(ann, fs_target, input_length, output_length):
+    """Keep annotations paired with the samples returned by resample_sig.
+
+    Each annotation moves to the nearest output sample, rounding half up, and is
+    clamped to the final sample when downsampling truncates the last interval.
+    """
     samples = np.asarray(ann.sample)
     if not np.all((samples >= 0) & (samples < input_length)):
         raise ValueError("Annotation indices must lie within the input signal")
 
-    # resample_sig rounds the length down. Events in the remaining fraction
-    # of an output interval share the final sample, retaining their order.
-    new_sample = resample_ann(samples, fs, fs_target)
+    # Map onto the grid resample_sig produced, rounding half up to the nearest
+    # output sample: a truncated position lands one sample before its event
+    # whenever the event falls in the later half of an output interval. Events in
+    # the remaining fraction of an interval share the final sample, retaining
+    # their order. Widen before scaling so integer annotations cannot overflow.
+    scaled = samples.astype(np.float64, copy=False) * output_length / input_length
+    new_sample = np.floor(scaled + 0.5).astype(np.int64)
     np.minimum(new_sample, output_length - 1, out=new_sample)
     return Annotation(
         record_name=ann.record_name,
@@ -110,14 +154,19 @@ def _resample_paired_ann(ann, fs, fs_target, input_length, output_length):
         num=ann.num,
         aux_note=ann.aux_note,
         fs=fs_target,
+        label_store=ann.label_store,
+        description=ann.description,
+        custom_labels=ann.custom_labels,
+        contained_labels=ann.contained_labels,
     )
 
 
 def resample_singlechan(x, ann, fs, fs_target):
     """Resample a single-channel signal with its annotations.
 
-    Annotations must lie within the input signal. If downsampling truncates
-    the final interval, its annotations are kept on the last output sample.
+    Annotations must lie within the input signal. Each annotation is placed on
+    the nearest output sample, rounding half up. If downsampling truncates the
+    final interval, its annotations are kept on the last output sample.
 
     Parameters
     ----------
@@ -135,7 +184,8 @@ def resample_singlechan(x, ann, fs, fs_target):
     resampled_x : ndarray
         Array of the resampled signal values.
     resampled_ann : WFDB Annotation
-        Annotation containing resampled annotation locations.
+        Annotation with resampled locations and the original label fields,
+        custom definitions and label summary, if present.
 
     Raises
     ------
@@ -145,15 +195,16 @@ def resample_singlechan(x, ann, fs, fs_target):
 
     """
     resampled_x, _ = resample_sig(x, fs, fs_target)
-    resampled_ann = _resample_paired_ann(ann, fs, fs_target, len(x), len(resampled_x))
+    resampled_ann = _resample_paired_ann(ann, fs_target, len(x), len(resampled_x))
     return resampled_x, resampled_ann
 
 
 def resample_multichan(xs, ann, fs, fs_target, resamp_ann_chan=0):
     """Resample multiple channels with their annotations.
 
-    Annotations must lie within the input signal. If downsampling truncates
-    the final interval, its annotations are kept on the last output sample.
+    Annotations must lie within the input signal. Each annotation is placed on
+    the nearest output sample, rounding half up. If downsampling truncates the
+    final interval, its annotations are kept on the last output sample.
 
     Parameters
     ----------
@@ -173,7 +224,8 @@ def resample_multichan(xs, ann, fs, fs_target, resamp_ann_chan=0):
     ndarray
         Array of the resampled signal values.
     resampled_ann : WFDB Annotation
-        Annotation containing resampled annotation locations.
+        Annotation with resampled locations and the original label fields,
+        custom definitions and label summary, if present.
 
     Raises
     ------
@@ -190,7 +242,7 @@ def resample_multichan(xs, ann, fs, fs_target, resamp_ann_chan=0):
         lx.append(resampled_x)
 
     resampled_ann = _resample_paired_ann(
-        ann, fs, fs_target, len(xs), len(lx[resamp_ann_chan])
+        ann, fs_target, len(xs), len(lx[resamp_ann_chan])
     )
 
     return np.column_stack(lx), resampled_ann
@@ -200,10 +252,11 @@ def resample_multichan(xs, ann, fs, fs_target, resamp_ann_chan=0):
 def normalize_bound(sig, lb=0, ub=1):
     """Normalize a signal between the lower and upper bound.
 
-    Integer signals are shifted by their minimum before conversion to floating
-    point, so small differences are retained even when the samples have a
-    large offset. The result is always within the bounds. A constant signal
-    is normalized to the middle of the bounds.
+    Integer and floating-point signals are shifted by their minimum before
+    scaling to retain small differences when samples have a large common
+    offset. Integer signals are shifted before conversion to floating point.
+    The result is clipped to the bounds. A constant signal is normalized to
+    the midpoint of the bounds.
 
     Parameters
     ----------
@@ -241,9 +294,24 @@ def normalize_bound(sig, lb=0, ub=1):
         )
         result = shifted.astype(np.float64) * coef + lb
     else:
-        mid_v = max_v - (max_v - min_v) / 2
-        coef = (ub - lb) / (max_v - min_v)
-        result = np.multiply(sig, coef) - (mid_v * coef) + mid
+        if isinstance(min_v, (date, timedelta, np.datetime64)):
+            raise TypeError("normalize_bound requires numeric signal values")
+        dtype = np.asanyarray(sig).dtype
+        if (
+            np.issubdtype(dtype, np.floating)
+            and min_v < 0 < max_v
+            and np.isfinite(min_v)
+            and np.isfinite(max_v)
+            and max_v >= np.finfo(dtype).max + min_v
+        ):
+            # The range overflows the dtype, so halve before subtracting.
+            # Divide first to avoid rounding a very small scale factor.
+            half_min = min_v * 0.5
+            shifted = np.subtract(np.multiply(sig, 0.5), half_min)
+            fraction = np.divide(shifted, max_v * 0.5 - half_min, dtype=dtype.type)
+        else:
+            fraction = np.subtract(sig, min_v) / (max_v - min_v)
+        result = fraction * (ub - lb) + lb
     # Rounding can put a value just past a bound, so keep it within them
     return np.clip(result, min(lb, ub), max(lb, ub))
 
@@ -262,11 +330,14 @@ def smooth(sig, window_size):
     Returns
     -------
     ndarray
-        The convolved input signal with the desired box waveform.
+        The convolved input signal with the desired box waveform. The result
+        has the length of ``signal``, also when ``window_size`` exceeds it.
+        Samples outside the signal count as zero, which pulls the values
+        within half a window of either end toward zero.
 
     """
     box = np.ones(window_size) / window_size
-    return np.convolve(sig, box, mode="same")
+    return signal.convolve(sig, box, mode="same", method="direct")
 
 
 def get_filter_gain(b, a, f_gain, fs):

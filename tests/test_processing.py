@@ -16,8 +16,33 @@ class TestProcessing:
         # At 700 Hz, sample 700 is exactly one second into the recording.
         samples = np.array([0, 699, 700, 701, 1400], dtype=np.int16)
         actual = processing.resample_ann(samples, 700, 360)
-        np.testing.assert_array_equal(actual, [0, 359, 360, 360, 720])
+        np.testing.assert_array_equal(actual, [0, 359, 360, 361, 720])
         assert actual.dtype == np.int64
+
+    def test_resample_ann_rounds_half_up(self):
+        # Sample 18 maps to 12.5, so rounding to even would choose 12.
+        samples = np.array([17, 18, 19])
+        actual = processing.resample_ann(samples, 360, 250)
+        np.testing.assert_array_equal(actual, [12, 13, 13])
+
+    @pytest.mark.parametrize("length, expected", [(3601, 1799), (3602, 1800)])
+    def test_resample_ann_output_length(self, length, expected):
+        # The same midpoint is past the last output sample only in the shorter record.
+        y, _ = processing.resample_sig(np.zeros(length), 500, 250)
+        samples = np.array([1, 3599], dtype=np.int16)
+        np.testing.assert_array_equal(
+            processing.resample_ann(samples, 500, 250), [1, 1800]
+        )
+        actual = processing.resample_ann(samples, 500, 250, output_length=len(y))
+        np.testing.assert_array_equal(actual, [1, expected])
+        assert actual.dtype == np.int64
+
+    @pytest.mark.parametrize(
+        "length, error", [(0, ValueError), (1.5, TypeError), (True, TypeError)]
+    )
+    def test_resample_ann_invalid_output_length(self, length, error):
+        with pytest.raises(error, match="output_length"):
+            processing.resample_ann([0], 500, 250, output_length=length)
 
     @pytest.mark.parametrize(
         "resample, channels",
@@ -51,6 +76,71 @@ class TestProcessing:
         assert result.fs == 360
         np.testing.assert_array_equal(ann.sample, [0, 350, 699, 700])
 
+    @pytest.mark.parametrize(
+        "resample, channels",
+        [(processing.resample_singlechan, 1), (processing.resample_multichan, 2)],
+    )
+    @pytest.mark.parametrize("field", ["label_store", "description", "symbol"])
+    def test_resample_paired_labels(self, tmp_path, resample, channels, field):
+        # A reader may request just one label field. Even a familiar symbol
+        # can have a record-specific definition that must survive a write.
+        source = tmp_path / "source.atr"
+        wfdb.Annotation(
+            "source",
+            "atr",
+            sample=np.array([100, 500, 900]),
+            label_store=np.array([1, 5, 1]),
+            custom_labels=[(5, "V", "Study group V")],
+            fs=500,
+        ).write(source)
+        ann = wfdb.read_annotations(source, label_fields=field, summarize_labels=True)
+        x = np.zeros(1000) if channels == 1 else np.zeros((1000, 2))
+
+        _, result = resample(x, ann, fs=500, fs_target=250)
+
+        assert result.get_label_fields() == [field]
+        np.testing.assert_array_equal(getattr(result, field), getattr(ann, field))
+        output = tmp_path / "output.atr"
+        result.write(output)
+        reread = wfdb.read_annotations(
+            output, label_fields=["label_store", "description"]
+        )
+        np.testing.assert_array_equal(reread.sample, [50, 250, 450])
+        np.testing.assert_array_equal(reread.label_store, [1, 5, 1])
+        assert reread.description[1] == "Study group V"
+        assert ann.contained_labels.equals(result.contained_labels)
+
+    @pytest.mark.parametrize(
+        "resample, channels",
+        [(processing.resample_singlechan, 1), (processing.resample_multichan, 2)],
+    )
+    def test_resample_paired_rounds_to_nearest_sample(self, resample, channels):
+        # 340 * 360 / 701 is 174.6: the annotation belongs on output sample 175,
+        # where the impulse peak lands, not on 174 where truncating puts it. The
+        # int16 annotation also catches a multiply that overflows before scaling.
+        x = np.zeros(701)
+        x[340] = 1.0
+        if channels == 2:
+            x = np.column_stack((x, np.zeros(701)))
+        ann = wfdb.Annotation("test", "atr", sample=np.array([340], dtype=np.int16))
+        resampled_x, result = resample(x, ann, fs=700, fs_target=360)
+
+        peak = resampled_x[:, 0] if channels == 2 else resampled_x
+        assert np.argmax(peak) == 175
+        np.testing.assert_array_equal(result.sample, [175])
+
+    def test_resample_paired_matches_signal_peak_for_every_sample(self):
+        # Regression for the truncated mapping: an impulse at any input sample
+        # resamples onto the output sample its annotation lands on.
+        for sample in range(701):
+            x = np.zeros(701)
+            x[sample] = 1.0
+            ann = wfdb.Annotation("test", "atr", sample=np.array([sample]))
+            resampled_x, result = processing.resample_singlechan(
+                x, ann, fs=700, fs_target=360
+            )
+            assert result.sample[0] == np.argmax(resampled_x), sample
+
     def test_resample_paired_trailing_samples(self):
         # Several annotations can fall in the same truncated output interval.
         ann = wfdb.Annotation("test", "atr", sample=np.array([0, 19, 20, 21, 22]))
@@ -63,6 +153,21 @@ class TestProcessing:
         ann = wfdb.Annotation("test", "atr", sample=np.array([sample]))
         with pytest.raises(ValueError, match="input signal"):
             processing.resample_singlechan(np.zeros(701), ann, 700, 360)
+
+    @pytest.mark.parametrize(
+        "fs, fs_target", [(360, np.int16(250)), (np.float16(360), 250)]
+    )
+    def test_resample_numpy_rates(self, fs, fs_target):
+        # The intermediate product (360 * 250) exceeds both int16 and float16.
+        x = np.zeros(360)
+        x[180] = 1
+        ann = wfdb.Annotation("test", "atr", sample=np.array([180]))
+
+        y, result = processing.resample_singlechan(x, ann, fs, fs_target)
+
+        assert len(y) == 250
+        assert np.argmax(y) == 125
+        np.testing.assert_array_equal(result.sample, [125])
 
     def test_resample_no_output_samples(self):
         ann = wfdb.Annotation("test", "atr", sample=np.array([0]))
@@ -130,6 +235,16 @@ class TestProcessing:
 
         assert np.isnan(new_x).tolist() == ((new_t > 5) & (new_t < 7)).tolist()
 
+    def test_resample_missing_next_to_aligned_sample(self):
+        # Output 90 of 100 is exactly input 63 of 70, even though
+        # (70 / 100) * 90 evaluates to 62.99999999999999.
+        x = np.ones(70)
+        x[62] = np.nan
+
+        y, _ = processing.resample_sig(x, fs=250, fs_target=360)
+
+        assert np.flatnonzero(np.isnan(y)).tolist() == [88, 89]
+
     @pytest.mark.parametrize(
         "gap, expected", [([500], [50]), (list(range(501, 509)), [50, 51])]
     )
@@ -141,6 +256,28 @@ class TestProcessing:
         new_x, _ = processing.resample_sig(x, fs=1000, fs_target=100)
 
         assert np.flatnonzero(np.isnan(new_x)).tolist() == expected
+
+    @pytest.mark.parametrize(
+        "length, fs, fs_target, gap, expected",
+        [
+            (1001, 1000, 100, 5, 0),  # nearer 0 than 10.01
+            (23, 1000, 100, 6, 1),  # nearer 11.5 than 0
+            (1000, 1000, 100, 505, 51),  # halfway between 500 and 510
+            (12, 360, 180, 5, 3),  # halfway between 4 and 6
+            (1000, 1000, 100, 999, 99),  # after the last output sample
+        ],
+    )
+    def test_resample_missing_on_output_grid(
+        self, length, fs, fs_target, gap, expected
+    ):
+        """A missing sample follows the nearest output, including at a midpoint."""
+        x = np.ones(length)
+        x[gap] = np.nan
+
+        y, _ = processing.resample_sig(x, fs, fs_target)
+
+        assert np.flatnonzero(np.isnan(y)).tolist() == [expected]
+        np.testing.assert_allclose(y[~np.isnan(y)], 1)
 
     def test_normalize_bound(self):
         sig, _ = wfdb.rdsamp("sample-data/100")
@@ -157,6 +294,38 @@ class TestProcessing:
         hp, sp = processing.find_peaks(x)
         assert np.array_equal(hp, [1, 8])
         assert np.array_equal(sp, [6, 10])
+
+    def test_find_peaks_flat_sections(self):
+        # A flat top and a flat bottom are peaks. Flat steps on the way up or
+        # down, and a flat end, are not.
+        x = [0, 1, 1, 2, 5, 5, 5, 5, 3, 3, 1, 1, 1, 4, 4]
+        hp, sp = processing.find_peaks(x)
+        assert hp.size == 0
+        np.testing.assert_array_equal(sp, [5, 11])
+
+    def test_find_peaks_infinite_plateaus(self):
+        # Use the lower middle index for the even top and the center of the bottom.
+        x = np.array([0, np.inf, np.inf, 0, -np.inf, -np.inf, -np.inf, 0])
+        with np.errstate(invalid="raise"):
+            hp, sp = processing.find_peaks(x)
+        assert hp.size == 0
+        np.testing.assert_array_equal(sp, [1, 5])
+
+    @pytest.mark.parametrize("level", [1, np.inf, -np.inf])
+    @pytest.mark.parametrize("dtype", [float, object])
+    def test_find_peaks_gap_in_flat_section(self, level, dtype):
+        x = np.array([0, level, level, np.nan, level, level, 0], dtype=dtype)
+        hp, sp = processing.find_peaks(x)
+        assert hp.size == 0
+        assert sp.size == 0
+
+    def test_find_peaks_on_either_side_of_gap(self):
+        # Pairing the two flat sections across the gap would give a false
+        # minimum at index 7, even though that sample itself is present.
+        x = np.array([0, 2, 2, 0, -1, -1, -1, -1, np.nan, -2, -2, 0, 1, 0])
+        hp, sp = processing.find_peaks(x)
+        np.testing.assert_array_equal(hp, [12])
+        np.testing.assert_array_equal(sp, [1])
 
     @pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32, np.int64])
     def test_find_peaks_signed_integer_limits(self, dtype):
@@ -344,6 +513,34 @@ class TestProcessing:
         )
 
         assert np.array_equal(peaks, expected_peaks)
+
+    def test_gqrs_matches_wfdb_gqrs_without_configuration_file(self):
+        """
+        ``sample-data/100.qrs`` was written by ``gqrs -r 100``, which uses
+        WFDB's built-in parameters rather than those of ``gqrs.conf``. With
+        those four values, ``gqrs_detect`` gives the same beats. With its own
+        defaults, it misses the beat at sample 64.
+        """
+        record = wfdb.read_record(
+            "sample-data/100", kind="digital", layout="uniform", channels=[0]
+        )
+        signal = wfdb.read_header("sample-data/100").signals[0]
+        reference = wfdb.read_annotations("sample-data/100.qrs")
+        expected = reference.sample[np.array(reference.symbol) == "N"]
+        kwargs = dict(
+            digital_signal=record.signals.values[:, 0],
+            fs=record.metadata.fs,
+            adc_gain=signal.adc_gain,
+            adc_zero=signal.adc_zero,
+        )
+
+        peaks = processing.gqrs_detect(
+            **kwargs, RRmin=0.2, RTmin=0.21, RTmax=0.35, QRSamin=150
+        )
+
+        assert len(expected) == 2273
+        np.testing.assert_array_equal(peaks, expected)
+        assert 64 not in processing.gqrs_detect(**kwargs)
 
     @staticmethod
     def _run_gqrs(x, fs, adc_gain, adc_zero):
@@ -600,6 +797,25 @@ class TestComputeHr:
         expected[7:] = 60 / 4
         np.testing.assert_allclose(hr, expected)
 
+    @pytest.mark.parametrize("dtype", [np.int8, np.uint8, np.int16, np.uint16])
+    def test_last_beat_at_dtype_limit(self, dtype):
+        """The sample after the last beat must not wrap to the start."""
+        last = np.iinfo(dtype).max
+        beats = np.array([last - 75, last - 25, last], dtype=dtype)
+        hr = processing.compute_hr(n_samples=last + 3, qrs_indices=beats, fs=50)
+
+        expected = np.full(last + 3, np.nan)
+        expected[last - 24 : last + 1] = 60
+        expected[last + 1 :] = 120
+        np.testing.assert_allclose(hr, expected)
+
+    def test_rate_precision_with_float16_fs(self):
+        """Converting slice bounds must not reduce the precision of the RR interval."""
+        beats = np.array([0, 200], dtype=np.int32)
+        hr = processing.compute_hr(n_samples=202, qrs_indices=beats, fs=np.float16(256))
+
+        np.testing.assert_allclose(hr[201], 60 * 256 / 200)
+
     def test_last_beat_past_end(self):
         """A last beat beyond the signal doesn't raise an IndexError."""
         hr = processing.compute_hr(sig_len=8, qrs_inds=[0, 2, 6, 12], fs=60)
@@ -629,6 +845,28 @@ class TestComputeHr:
 
 class TestCompareAnnotations:
     """Tests for compare_annotations."""
+
+    def test_repeated_reference_before_match(self):
+        """A test annotation beyond both windows can match a later reference."""
+        comparator = processing.compare_annotations(
+            np.array([10, 10, 100]), np.array([100]), window_width=5
+        )
+
+        assert comparator.matching_sample_nums.tolist() == [-1, -1, 0]
+        assert (comparator.tp, comparator.fp, comparator.fn) == (1, 0, 2)
+
+    def test_repeated_reference_before_contested_match(self):
+        """Earlier unmatched references should not change which reference wins."""
+        detected = np.array([100, 101])
+        baseline = processing.compare_annotations(
+            np.array([99, 100]), detected, window_width=2
+        )
+        result = processing.compare_annotations(
+            np.array([10, 10, 99, 100]), detected, window_width=2
+        )
+        np.testing.assert_array_equal(
+            result.matching_sample_nums[2:], baseline.matching_sample_nums
+        )
 
     def test_test_annotation_matched_once(self):
         """A test annotation isn't matched to two reference annotations."""
@@ -681,6 +919,72 @@ class TestCompareAnnotations:
 class TestQrs:
     """Testing QRS detectors"""
 
+    @pytest.mark.parametrize("cpus, processes", [(1, 1), (2, 1), (8, 7)])
+    def test_benchmark_mitdb_processes(self, monkeypatch, cpus, processes):
+        evaluate = processing.evaluate
+        pool = mock.MagicMock()
+        pool.return_value.__enter__.return_value.starmap.return_value = [
+            processing.compare_annotations(np.array([10]), np.array([10]), 5)
+        ]
+        monkeypatch.setattr(evaluate, "Pool", pool)
+        monkeypatch.setattr(evaluate, "cpu_count", lambda: cpus)
+        monkeypatch.setattr(evaluate, "get_record_list", lambda _: ["100"])
+        _, sensitivity, _ = evaluate.benchmark_mitdb(None)
+        pool.assert_called_once_with(processes)
+        assert sensitivity == 1
+
+    @pytest.mark.parametrize(
+        "symbols, beats, counts",
+        [
+            (["+", "N", "+", "V", "~"], [300, 700], (2, 0, 0)),
+            (["N", "f", '"', "~", "+"], [100, 300], (1, 1, 1)),
+            (["+", "~", '"', "+", "~"], [], (0, 2, 0)),
+        ],
+    )
+    def test_benchmark_mitdb_qrs_references(
+        self, tmp_path, monkeypatch, symbols, beats, counts
+    ):
+        """Select beats by type, regardless of where rhythm and noise labels occur."""
+        wfdb.wrann(
+            "example",
+            "atr",
+            np.arange(100, 1000, 200),
+            symbol=symbols,
+            fs=250,
+            write_dir=tmp_path,
+        )
+
+        def read_local(record, extension, pn_dir, **kwargs):
+            return wfdb.rdann(str(tmp_path / record), extension, **kwargs)
+
+        signal = np.zeros((1000, 1))
+        monkeypatch.setattr(processing.evaluate, "rdann", read_local)
+        monkeypatch.setattr(
+            processing.evaluate, "rdsamp", mock.Mock(return_value=(signal, {"fs": 250}))
+        )
+        # Keep detections fixed even when they fall on non-beat annotations.
+        detector = mock.Mock(return_value=np.array([300, 700]))
+        result = processing.evaluate.benchmark_mitdb_record("example", detector, False)
+        np.testing.assert_array_equal(result.ref_sample, beats)
+        assert (result.tp, result.fp, result.fn) == counts
+
+    @pytest.mark.parametrize(
+        ("fs", "width", "minimum"),
+        [(360, 0.1, 109), (250, 0.08, 61), (125, 0.032, 16)],
+    )
+    def test_xqrs_minimum_filter_length(self, fs, width, minimum):
+        # The wavelet sets the limit in the first two cases, the bandpass
+        # filter in the last. Only the selected samples count.
+        signal = np.arange(1000.0)
+        conf = processing.XQRS.Conf(qrs_width=width)
+        detector = processing.XQRS(signal=signal, fs=fs, conf=conf)
+        start = 200
+        for length in (8, minimum - 1):
+            message = f"at least {minimum} samples.*selected range has {length}"
+            with pytest.raises(ValueError, match=message):
+                detector.detect(start=start, stop=start + length, verbose=False)
+        detector.detect(start=start, stop=start + minimum, verbose=False)
+
     def test_xqrs(self):
         """Run XQRS detector on record 100 and compare to reference annotations"""
         sig, fields = wfdb.rdsamp("sample-data/100", channels=[0])
@@ -695,6 +999,82 @@ class TestQrs:
 
         assert comparator.sensitivity > 0.99
         assert comparator.positive_predictivity > 0.99
+
+    def test_xqrs_start_and_stop(self):
+        """start and stop select the same samples as sampfrom and sampto."""
+        record = wfdb.read_record(
+            "sample-data/100", layout="uniform", stop=20000, channels=[0]
+        )
+        signal = record.signals.values[:, 0]
+        new = processing.xqrs_detect(
+            signal=signal, fs=360, start=5000, stop=15000, verbose=False
+        )
+        old = processing.xqrs_detect(
+            signal=signal, fs=360, sampfrom=5000, sampto=15000, verbose=False
+        )
+        positional = processing.xqrs_detect(signal, 360, 5000, 15000, verbose=False)
+        np.testing.assert_array_equal(new, old)
+        np.testing.assert_array_equal(new, positional)
+        assert new.size and new.min() >= 5000 and new.max() < 15000
+
+        xqrs = processing.XQRS(signal=signal, fs=360)
+        xqrs.detect(start=5000, stop=15000, verbose=False)
+        np.testing.assert_array_equal(xqrs.qrs_indices, new)
+
+        whole = processing.xqrs_detect(signal=signal, fs=360, verbose=False)
+        for stop in (None, "end"):
+            np.testing.assert_array_equal(
+                processing.xqrs_detect(signal=signal, fs=360, stop=stop, verbose=False),
+                whole,
+            )
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"start": 0, "sampfrom": 0}, {"stop": 10, "sampto": 10}]
+    )
+    def test_xqrs_rejects_both_spellings(self, kwargs):
+        with pytest.raises(TypeError, match="cannot specify both"):
+            processing.xqrs_detect(signal=np.zeros(10), fs=360, **kwargs)
+
+    def test_xqrs_range_errors_use_the_new_names(self):
+        xqrs = processing.XQRS(signal=np.arange(10.0), fs=360)
+        with pytest.raises(ValueError, match="'start' cannot be negative"):
+            xqrs.detect(start=-1, verbose=False)
+        with pytest.raises(ValueError, match="'stop' cannot exceed"):
+            xqrs.detect(stop=11, verbose=False)
+
+    @pytest.mark.parametrize(("stop", "learned"), [(17975, False), (18000, True)])
+    def test_xqrs_learning_in_selected_range(self, stop, learned):
+        # The eighth calibration peak is near sample 17947. Only the longer
+        # window leaves a full QRS width (36 samples) to its right.
+        record = wfdb.read_record(
+            "sample-data/100", layout="uniform", stop=20000, channels=[0]
+        )
+        signal = record.signals.values[:, 0]
+        start = 15840
+        ranged = processing.XQRS(signal=signal, fs=360)
+        cropped = processing.XQRS(signal=signal[start:stop], fs=360)
+
+        ranged.detect(start=start, stop=stop, verbose=False)
+        cropped.detect(verbose=False)
+
+        assert ranged.learned_init_params == learned
+        assert cropped.learned_init_params == learned
+        np.testing.assert_array_equal(ranged.qrs_indices, cropped.qrs_indices + start)
+
+    def test_xqrs_short_flat_range(self):
+        # The selected samples are flat and too short for the bandpass filter.
+        signal = np.zeros(10)
+        signal[[0, -1]] = 1
+        beats = processing.xqrs_detect(
+            signal=signal, fs=360, start=1, stop=9, verbose=False
+        )
+        assert beats.size == 0
+
+    def test_xqrs_empty_range(self, capsys):
+        detector = processing.XQRS(signal=np.arange(1000.0), fs=360)
+        detector.detect(start=500, stop=500)
+        assert detector.qrs_indices.size == 0
+        assert "No samples in the selected range" in capsys.readouterr().out
 
     def test_xqrs_backsearch_checks_each_peak_once(self):
         """Backsearch does not recheck rejected peaks in a gap (issue #352)."""
@@ -764,7 +1144,7 @@ class TestXQRSDetect:
 
     def test_xqrs_detect_forwards_learn(self):
         """xqrs_detect forwards its learn argument to XQRS.detect (issue #473)."""
-        sig, fields = wfdb.rdsamp("sample-data/100", channels=[0])
+        record = wfdb.read_record("sample-data/100", layout="uniform", channels=[0])
 
         def fake_detect(self, *args, **kwargs):
             # Stand in for the real detector so xqrs_detect can return.
@@ -773,7 +1153,9 @@ class TestXQRSDetect:
         with mock.patch.object(
             processing.XQRS, "detect", autospec=True, side_effect=fake_detect
         ) as mock_detect:
-            processing.xqrs_detect(sig=sig[:, 0], fs=fields["fs"], learn=False)
+            processing.xqrs_detect(
+                signal=record.signals.values[:, 0], fs=record.metadata.fs, learn=False
+            )
 
         assert mock_detect.call_count == 1
         assert mock_detect.call_args.kwargs["learn"] is False
@@ -812,11 +1194,102 @@ class TestRr2Ann:
         assert ann.symbol == ["V", "N", "V"]
 
     def test_fractional_intervals(self, tmp_path, monkeypatch):
-        """Fractional intervals are summed before rounding, so they don't drift."""
+        """Fractional intervals are summed before rounding, with halves up."""
         monkeypatch.chdir(tmp_path)
         processing.hr.rr2ann(np.array([4.5, 4.5, 4.5]), "t", "atr")
-        np.testing.assert_array_equal(wfdb.rdann("t", "atr").sample, [4, 9, 14])
+        np.testing.assert_array_equal(wfdb.rdann("t", "atr").sample, [5, 9, 14])
 
         rr_array = np.array([[4.5, 4.5, 4.5], ["V", "N", "V"]]).T
         processing.hr.rr2ann(rr_array, "t", "atr")
-        np.testing.assert_array_equal(wfdb.rdann("t", "atr").sample, [4, 9, 14])
+        np.testing.assert_array_equal(wfdb.rdann("t", "atr").sample, [5, 9, 14])
+
+    @pytest.mark.parametrize(
+        "intervals, expected",
+        [
+            ([0.5] * 6, [1, 1, 2, 2, 3, 3]),
+            ([72.5] * 3, [73, 145, 218]),
+            ([4.5, 4.5, 4.5], [5, 9, 14]),
+        ],
+    )
+    def test_half_sample_intervals_round_up(
+        self, tmp_path, monkeypatch, intervals, expected
+    ):
+        """Half-sample cumulative intervals round up, matching WFDB C."""
+        monkeypatch.chdir(tmp_path)
+        processing.hr.rr2ann(intervals, "t", "atr")
+        ann = wfdb.read_annotations(tmp_path / "t.atr")
+        np.testing.assert_array_equal(ann.sample, expected)
+
+    def test_half_sample_times_round_up(self, tmp_path, monkeypatch):
+        """Half-sample times round up, matching WFDB C."""
+        monkeypatch.chdir(tmp_path)
+        times = np.array([0.1, 0.3, 0.5])
+        processing.hr.rr2ann(times, "t", "atr", fs=25, as_time=True)
+        ann = wfdb.read_annotations(tmp_path / "t.atr")
+        np.testing.assert_array_equal(ann.sample, [3, 8, 13])
+
+    def test_zero_time_kept(self, tmp_path, monkeypatch):
+        """A time of zero is kept when as_time is True."""
+        monkeypatch.chdir(tmp_path)
+        times = np.array([0.0, 0.1, 0.3])
+        processing.hr.rr2ann(times, "t", "atr", fs=25, as_time=True)
+        ann = wfdb.read_annotations(tmp_path / "t.atr")
+        np.testing.assert_array_equal(ann.sample, [0, 3, 8])
+
+    @pytest.mark.parametrize(
+        "intervals, expected",
+        [
+            ([100, 0, 100], [100, 200]),
+            ([100, -50, 100], [100, 200]),
+        ],
+    )
+    def test_skips_non_positive_intervals(
+        self, tmp_path, monkeypatch, intervals, expected
+    ):
+        """Zero and negative intervals are skipped, matching WFDB C."""
+        monkeypatch.chdir(tmp_path)
+        processing.hr.rr2ann(intervals, "t", "atr")
+        ann = wfdb.read_annotations(tmp_path / "t.atr")
+        np.testing.assert_array_equal(ann.sample, expected)
+
+    @pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf])
+    @pytest.mark.parametrize("as_time", [False, True])
+    def test_rejects_non_finite_values(self, tmp_path, monkeypatch, bad_value, as_time):
+        """Non-finite intervals and times raise ValueError."""
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ValueError, match="finite"):
+            processing.hr.rr2ann([1.0, bad_value, 2.0], "t", "atr", as_time=as_time)
+
+    def test_skips_non_positive_intervals_with_symbols(self, tmp_path, monkeypatch):
+        """Symbols are skipped along with zero and negative intervals."""
+        monkeypatch.chdir(tmp_path)
+        rr_array = np.array([[100, 0, -5, 50], ["N", "V", "S", "N"]]).T
+        processing.hr.rr2ann(rr_array, "t", "atr")
+
+        ann = wfdb.read_annotations(tmp_path / "t.atr")
+        np.testing.assert_array_equal(ann.sample, [100, 150])
+        assert ann.symbol == ["N", "N"]
+
+    @pytest.mark.parametrize("rr_array", [np.array([]), np.empty((0, 2)), [0, -1, 0]])
+    def test_empty_after_filtering(self, tmp_path, monkeypatch, rr_array):
+        """Empty or non-positive inputs write an empty annotation file."""
+        monkeypatch.chdir(tmp_path)
+        processing.hr.rr2ann(rr_array, "t", "atr")
+
+        ann = wfdb.read_annotations(tmp_path / "t.atr")
+        assert ann.sample.size == 0
+        assert ann.symbol == []
+
+
+@pytest.mark.parametrize("fs", [0, -1, -360.0, np.nan, np.inf, -np.inf, None, True])
+def test_compute_hr_invalid_fs(fs):
+    with pytest.raises(ValueError, match="positive finite sampling frequency"):
+        processing.compute_hr(n_samples=100, qrs_indices=np.array([10, 50]), fs=fs)
+
+
+@pytest.mark.parametrize("n_samples", [-1, -10, 1.5, True])
+def test_compute_hr_invalid_n_samples(n_samples):
+    with pytest.raises(ValueError, match="n_samples must be a non-negative integer"):
+        processing.compute_hr(
+            n_samples=n_samples, qrs_indices=np.array([10, 50]), fs=360
+        )

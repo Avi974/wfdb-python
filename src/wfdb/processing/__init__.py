@@ -1,3 +1,11 @@
+from wfdb.processing._abp import wabp_detect
+from wfdb.processing._average_beats import AverageBeat, average_beats
+from wfdb.processing._delay import SignalDelay, signal_delay
+from wfdb.processing._signal_quality import (
+    QualityInterval,
+    SignalQuality,
+    signal_quality,
+)
 from wfdb.processing.basic import (
     get_filter_gain,
     normalize_bound,
@@ -7,6 +15,7 @@ from wfdb.processing.basic import (
     resample_singlechan,
 )
 from wfdb.processing.beat_comparison import BxbResult, bxb, bxb_record, sumstats
+from wfdb.processing.delineate import delineate
 from wfdb.processing.evaluate import (
     Comparator,
     benchmark_mitdb,
@@ -14,7 +23,12 @@ from wfdb.processing.evaluate import (
 )
 from wfdb.processing.filter import sigavg
 from wfdb.processing.hr import ann2rr, calc_mean_hr, calc_rr, compute_hr, rr2ann
-from wfdb.processing.peaks import correct_peaks, find_local_peaks, find_peaks
+from wfdb.processing.peaks import (
+    correct_beats,
+    correct_peaks,
+    find_local_peaks,
+    find_peaks,
+)
 from wfdb.processing.qrs import XQRS, gqrs_detect, xqrs_detect
 
 

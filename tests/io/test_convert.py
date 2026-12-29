@@ -1,6 +1,8 @@
+import datetime
 import math
 import os
 import shutil
+import struct
 import wave
 from pathlib import Path
 
@@ -8,8 +10,9 @@ import numpy as np
 import pytest
 from scipy.io import loadmat
 
+import wfdb
 from wfdb.io.annotation import rdann
-from wfdb.io.convert import wfdb_to_wav
+from wfdb.io.convert import read_wav, wfdb_to_wav
 from wfdb.io.convert.csv import csv2ann, csv_to_wfdb
 from wfdb.io.convert.edf import rdedfann, read_edf, wfdb_to_edf
 from wfdb.io.convert.matlab import wfdb_to_mat
@@ -205,6 +208,96 @@ class TestEdfToWfdb:
         assert info["comment"] == ["Event"]
         annotation = rdedfann(str(edf_file), info_only=False, record_only=True)
         assert annotation.sample[0] == expected_sample
+
+    @pytest.mark.parametrize("has_signal", [True, False])
+    @pytest.mark.parametrize(
+        "first_tal, comments, onset_times, samples, microsecond",
+        [
+            (b"+0.25\x14\x14\x00", ["Beat"], ["00:00:01.250"], [40], 250000),
+            (
+                b"+0.25\x14\x14Start\x14\x00",
+                ["Start", "Beat"],
+                ["00:00:00.000", "00:00:01.250"],
+                [0, 40],
+                250000,
+            ),
+            # Without a time-keeping annotation, the start is unknown
+            (
+                b"+0.25\x14Event\x14\x00",
+                ["Event", "Beat"],
+                ["00:00:00.250", "00:00:01.500"],
+                [8, 48],
+                0,
+            ),
+        ],
+    )
+    def test_edf_subsecond_start(
+        self,
+        tmp_path,
+        has_signal,
+        first_tal,
+        comments,
+        onset_times,
+        samples,
+        microsecond,
+    ):
+        """The start time has the fraction, and onsets count from that start."""
+        n_sig = 1 + has_signal
+        record_fields = [
+            ("0", 8),
+            ("", 80),
+            ("", 80),
+            ("01.01.00", 8),
+            ("00.00.00", 8),
+            (str(256 * (n_sig + 1)), 8),
+            ("EDF+C", 44),
+            ("2", 8),
+            ("1", 8),
+            (str(n_sig), 4),
+        ]
+        signal_fields = [
+            (["ECG", "EDF Annotations"], 16),
+            (["", ""], 80),
+            (["mV", ""], 8),
+            (["-32767", "-1"], 8),
+            (["32767", "1"], 8),
+            (["-32767", "-32768"], 8),
+            (["32767", "32767"], 8),
+            (["", ""], 80),
+            (["32", "32"], 8),
+            (["", ""], 32),
+        ]
+        header = "".join(value.ljust(width) for value, width in record_fields)
+        for values, width in signal_fields:
+            header += "".join(value.ljust(width) for value in values[-n_sig:])
+        # The beat is 1.25 s after the first sample
+        ecg = np.zeros((2, 32), dtype="<i2")
+        ecg[1, 8] = 1
+        tals = [first_tal, b"+1.25\x14\x14\x00+1.5\x14Beat\x14\x00"]
+        edf_file = tmp_path / "subsecond.edf"
+        with edf_file.open("wb") as f:
+            f.write(header.encode())
+            for ecg_block, tal in zip(ecg, tals):
+                f.write(ecg_block.tobytes() if has_signal else b"")
+                f.write(tal.ljust(64, b"\x00"))
+
+        info = rdedfann(str(edf_file), fs=32)
+        assert info["comment"] == comments
+        assert info["onset_time"] == onset_times
+        assert info["sample_num"] == samples
+        annotation = rdedfann(str(edf_file), info_only=False, record_only=True, fs=32)
+        np.testing.assert_array_equal(annotation.sample, samples)
+
+        start = datetime.datetime(2000, 1, 1, 0, 0, 0, microsecond)
+        metadata = read_edf(str(edf_file), header_only=True)
+        assert metadata["base_date"] == start.date()
+        assert metadata["base_time"] == start.time()
+        if has_signal:
+            record = read_edf(str(edf_file))
+            assert record.base_datetime == start
+            wfdb.write_record(tmp_path / "subsecond", record)
+            header = wfdb.read_header(tmp_path / "subsecond.hea")
+            assert header.base_datetime == start
 
     def test_rdedfann_annotation_only_requires_fs(self):
         """Annotation-only records have no implicit sample rate."""
@@ -485,8 +578,10 @@ class TestEdfToWfdb:
         np.testing.assert_allclose(
             edf.p_signal, mit.p_signal, rtol=0, atol=physical_lsb.min() / 4
         )
-        assert edf.checksum[0] == 56364
-        assert edf.checksum == [int(channel.sum() % 65536) for channel in edf.adc().T]
+        assert edf.checksum[0] == -9172
+        assert edf.checksum == [
+            int(channel.sum() + 32768) % 65536 - 32768 for channel in edf.adc().T
+        ]
 
     def test_edf_non_uniform(self):
         """Mixed-rate EDF data follows its header despite legacy offsets."""
@@ -683,7 +778,7 @@ class TestEdfToWfdb:
             record.p_signal[:, 0], [(32767 - sample) / 65535 for sample in samples]
         )
         np.testing.assert_array_equal(record.adc()[:, 0], expected_digital)
-        assert record.checksum == [sum(expected_digital) % 65536]
+        assert record.checksum == [(sum(expected_digital) + 32768) % 65536 - 32768]
 
         record.wrsamp(write_dir=str(tmp_path))
         np.testing.assert_allclose(
@@ -793,15 +888,71 @@ class TestEdfToWfdb:
         output = tmp_path / "copy.edf"
         wfdb_to_edf("sample-data/100", sampto=3601, output_filename=str(output))
         digital = rdrecord("sample-data/100", sampto=3601).adc()
+        padding = np.full(3599, -32768)
         first_block = np.concatenate((digital[:3600, 0], digital[:3600, 1]))
-        last_block = digital[3600, :]
+        # Each signal's part of the last block is padded where it ends, as
+        # mit2edf does, so the second signal starts at its usual offset
+        last_block = np.concatenate(
+            (digital[3600:, 0], padding, digital[3600:, 1], padding)
+        )
         raw = np.frombuffer(output.read_bytes()[256 * 3 :], dtype="<i2")
 
-        np.testing.assert_array_equal(
-            raw[: 2 * 3601], np.concatenate((first_block, last_block))
+        np.testing.assert_array_equal(raw, np.concatenate((first_block, last_block)))
+
+    def test_wfdb_to_edf_partial_last_block_round_trip(self, tmp_path):
+        """Every signal reads back after a last block that is not full."""
+        output = tmp_path / "100.edf"
+        wfdb_to_edf("sample-data/100", sampto=3700, output_filename=str(output))
+
+        original = rdrecord("sample-data/100", sampto=3700)
+        converted = read_edf(str(output))
+        np.testing.assert_allclose(
+            converted.p_signal[:3700], original.p_signal, atol=1e-10
         )
-        np.testing.assert_array_equal(raw[2 * 3601 :], -32768)
-        assert raw.size == 2 * 2 * 3600
+
+    @pytest.mark.parametrize(
+        "fs, n_sig, block_frames, duration",
+        [
+            # The block duration is a whole number of seconds
+            (500, 12, 500, b"1"),
+            # Ten seconds or one second would exceed the largest EDF block
+            (5000, 12, 500, b"0.1"),
+            # 51 / 512 s does not fit in the header field, but 480 / 512 s does
+            (512, 64, 480, b"0.9375"),
+            (2048, 256, 96, b"0.046875"),
+            # Ten seconds is not a whole number of frames
+            (0.25, 1, 3, b"12"),
+            # No block duration is exact, so it is rounded to fit
+            (62.4725, 1, 625, b"10.0044"),
+        ],
+    )
+    def test_wfdb_to_edf_block_duration(
+        self, tmp_path, fs, n_sig, block_frames, duration
+    ):
+        """The block duration in the header gives the sampling frequency."""
+        n_frames = block_frames + 1
+        sig = np.arange(n_frames * n_sig, dtype=np.int64).reshape(-1, n_sig) % 1000
+        wrsamp(
+            "rate",
+            fs=fs,
+            units=["mV"] * n_sig,
+            sig_name=[f"s{i}" for i in range(n_sig)],
+            d_signal=sig,
+            fmt=["16"] * n_sig,
+            adc_gain=[200.0] * n_sig,
+            baseline=[0] * n_sig,
+            write_dir=str(tmp_path),
+        )
+        output = tmp_path / "rate.edf"
+        wfdb_to_edf(str(tmp_path / "rate"), output_filename=str(output))
+
+        header = output.read_bytes()[:256]
+        assert int(header[236:244]) == 2
+        assert header[244:252].rstrip() == duration
+        record = read_edf(str(output))
+        assert record.fs == pytest.approx(fs, rel=1e-6)
+        assert record.sig_len == 2 * block_frames
+        np.testing.assert_allclose(record.p_signal[:n_frames], sig / 200, atol=1e-3)
 
     def test_wfdb_to_edf_rejects_samples_beyond_16_bits(self, tmp_path):
         """Values that EDF cannot store raise an error instead of wrapping."""
@@ -822,6 +973,188 @@ class TestEdfToWfdb:
         with pytest.raises(ValueError, match="signal 'ECG' has digital values"):
             wfdb_to_edf(str(tmp_path / "wide"), output_filename=str(output))
         assert not output.exists()
+
+    @pytest.mark.parametrize("fmt", ["80", "212", "16", "24", "32"])
+    @pytest.mark.parametrize("samples_per_frame", [None, [2, 1]])
+    def test_wfdb_to_edf_missing_samples(self, tmp_path, fmt, samples_per_frame):
+        """Missing samples are written as -32768, as mit2edf does."""
+        a = np.array([0.1, np.nan, -0.2, 0.3])
+        b = np.array([0.2, 0.4, np.nan, 0.5])
+        values = np.column_stack([a, b]) if samples_per_frame is None else [a, b[1:3]]
+        path = tmp_path / "missing"
+        wfdb.write_signals(
+            path,
+            values,
+            fs=100,
+            kind="physical",
+            formats=fmt,
+            channel_names=["a", "b"],
+            units=["mV", "mV"],
+            samples_per_frame=samples_per_frame,
+            adc_gain=[100.0, 100.0],
+            baseline=[0, 0],
+        )
+        output = tmp_path / "missing.edf"
+        wfdb_to_edf(str(path), output_filename=str(output))
+
+        # The only data block holds every sample of a, then every sample of b
+        samples = np.fromfile(output, dtype="<i2", offset=256 * 3)
+        if samples_per_frame is None:
+            out_a, out_b = samples.reshape(2, -1)
+            expected_b = [20, 40, -32768, 50]
+        else:
+            out_a, out_b = np.split(samples, [len(samples) // 3 * 2])
+            expected_b = [40, -32768]
+        np.testing.assert_array_equal(out_a[:4], [10, -32768, -20, 30])
+        np.testing.assert_array_equal(out_b[: len(expected_b)], expected_b)
+
+    @pytest.mark.parametrize(
+        ("signal_line", "dtype"),
+        [
+            ("16", "<i2"),
+            ("16 200", "<i2"),
+            ("16 200 0", "<i2"),
+            ("16 200 12", "<i2"),
+            ("16 200 0 0", "<i2"),
+            ("32 200", "<i4"),
+            ("24 200 24", "<i4"),
+            ("32 200 32", "<i4"),
+        ],
+    )
+    def test_wfdb_to_edf_optional_fields_omitted(self, tmp_path, signal_line, dtype):
+        """Records without an ADC resolution, ADC zero or description convert."""
+        sig = np.arange(-50, 50) * 3
+        (tmp_path / "short.hea").write_text(
+            f"short 1 100 100\nshort.dat {signal_line}\n"
+        )
+        samples = sig.astype(dtype)
+        if signal_line.startswith("24"):
+            # Format 24 packs the three low bytes of each sample
+            samples = samples.view(np.uint8).reshape(-1, 4)[:, :3]
+        (tmp_path / "short.dat").write_bytes(samples.tobytes())
+        output = str(tmp_path / "short.edf")
+        wfdb_to_edf(str(tmp_path / "short"), output_filename=output)
+
+        record = read_edf(output)
+        np.testing.assert_allclose(record.p_signal[:100, 0], sig / 200, atol=1e-3)
+
+    @pytest.mark.parametrize("adc_gain", [0.003, 0.01, 200, 1e6, 1e9, 32768 / 1.23e-5])
+    def test_wfdb_to_edf_physical_range(self, tmp_path, adc_gain):
+        """The physical range fits its header fields for any gain."""
+        sig = np.arange(-1000, 1000, 10).reshape(-1, 1)
+        wrsamp(
+            "gain",
+            fs=100,
+            units=["V"],
+            sig_name=["sig"],
+            d_signal=sig,
+            fmt=["16"],
+            adc_gain=[adc_gain],
+            baseline=[0],
+            write_dir=str(tmp_path),
+        )
+        output = str(tmp_path / "gain.edf")
+        wfdb_to_edf(str(tmp_path / "gain"), output_filename=output)
+
+        # Four digits are the fewest that fit next to a sign and an exponent
+        record = read_edf(output)
+        np.testing.assert_allclose(
+            record.p_signal[: len(sig)], sig / adc_gain, rtol=1e-3, atol=1 / adc_gain
+        )
+
+    def test_wfdb_to_edf_writes_start_datetime(self, tmp_path, capsys):
+        """The start date and time of the record go into the EDF header."""
+        output = tmp_path / "03700181.edf"
+        wfdb_to_edf(
+            "sample-data/03700181",
+            sampto=1250,
+            output_filename=str(output),
+            edf_plus=True,
+        )
+
+        header = output.read_bytes()[:256]
+        assert header[88:168].rstrip() == b"Startdate 15-AUG-1994"
+        assert header[168:176] == b"15.08.94"
+        assert header[176:184] == b"17.27.45"
+        assert "requires start date" not in capsys.readouterr().out
+
+    def test_wfdb_to_edf_writes_start_time_without_date(self, tmp_path, capsys):
+        """A start time without a date is kept, with the default date."""
+        wrsamp(
+            "timeonly",
+            fs=250,
+            units=["mV"],
+            sig_name=["ECG"],
+            d_signal=np.zeros((10, 1), dtype=np.int16),
+            fmt=["16"],
+            adc_gain=[200.0],
+            baseline=[0],
+            base_time=datetime.time(8, 5, 3),
+            write_dir=str(tmp_path),
+        )
+        output = tmp_path / "timeonly.edf"
+        wfdb_to_edf(
+            str(tmp_path / "timeonly"), output_filename=str(output), edf_plus=True
+        )
+
+        header = output.read_bytes()[:256]
+        assert header[88:168].rstrip() == b"Startdate not recorded"
+        assert header[168:176] == b"01.01.85"
+        assert header[176:184] == b"08.05.03"
+        assert "requires start date" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("year", [1975, 2085, 2150])
+    def test_wfdb_to_edf_start_year_outside_two_digit_range(self, tmp_path, year):
+        """A year outside 1985 to 2084 is "yy" in the date field and reads back."""
+        wrsamp(
+            "outside",
+            fs=250,
+            units=["mV"],
+            sig_name=["ECG"],
+            d_signal=np.zeros((10, 1), dtype=np.int16),
+            fmt=["16"],
+            adc_gain=[200.0],
+            baseline=[0],
+            base_time=datetime.time(8, 5, 3),
+            base_date=datetime.date(year, 3, 4),
+            write_dir=str(tmp_path),
+        )
+        output = tmp_path / "outside.edf"
+        wfdb_to_edf(
+            str(tmp_path / "outside"), output_filename=str(output), edf_plus=True
+        )
+
+        header = output.read_bytes()[:256]
+        assert header[88:168].rstrip() == f"Startdate 04-MAR-{year}".encode()
+        assert header[168:176] == b"04.03.yy"
+        record = read_edf(str(output))
+        assert record.base_date == datetime.date(year, 3, 4)
+        assert record.base_time == datetime.time(8, 5, 3)
+
+    @pytest.mark.parametrize(
+        "year, year_field",
+        [(1985, b"85"), (1999, b"99"), (2000, b"00"), (2070, b"70"), (2084, b"84")],
+    )
+    def test_wfdb_to_edf_start_year_two_digits(self, tmp_path, year, year_field):
+        """A year from 1985 to 2084 has two digits in the date field and reads back."""
+        wrsamp(
+            "inside",
+            fs=250,
+            units=["mV"],
+            sig_name=["ECG"],
+            d_signal=np.zeros((10, 1), dtype=np.int16),
+            fmt=["16"],
+            adc_gain=[200.0],
+            baseline=[0],
+            base_time=datetime.time(8, 5, 3),
+            base_date=datetime.date(year, 12, 31),
+            write_dir=str(tmp_path),
+        )
+        output = tmp_path / "inside.edf"
+        wfdb_to_edf(str(tmp_path / "inside"), output_filename=str(output))
+
+        assert output.read_bytes()[168:176] == b"31.12." + year_field
+        assert read_edf(str(output)).base_date == datetime.date(year, 12, 31)
 
 
 class TestCsvToWfdb:
@@ -876,7 +1209,7 @@ class TestCsvToWfdb:
 
         # Initial values and checksums of the digital samples (gain 200)
         assert record.init_value == [20, -50]
-        assert record.checksum == [(20 + 100 - 200) % 65536, 100]
+        assert record.checksum == [20 + 100 - 200, 100]
         for field in ["fmt", "adc_gain", "baseline", "adc_res", "adc_zero"]:
             assert getattr(record, field) == getattr(header, field), field
         assert record.init_value == header.init_value
@@ -956,7 +1289,7 @@ class TestCsvToWfdb:
                 csv_file, fs=100, units="mV", record_only=True, **kwargs
             )
 
-        assert record.checksum == [(20 + 100 - 200) % 65536, 100]
+        assert record.checksum == [20 + 100 - 200, 100]
         assert record.init_value == [20, -50]
         assert record.samps_per_frame is None
 
@@ -1016,6 +1349,63 @@ class TestCsv2Ann:
 
         assert ann.sample.tolist() == [29, 57, 113]
 
+    def test_missing_duration(self, tmp_path):
+        """Events with an empty duration are kept, and blank rows are ignored."""
+        csv_file = tmp_path / "example.csv"
+        csv_file.write_text(
+            "onset,duration,description\n0.5,,beat\n1.0,2.0,noise\n,,\n"
+        )
+
+        ann = csv2ann(str(csv_file), fs=100, record_only=True)
+
+        assert ann.sample.tolist() == [50, 100, 300]
+        assert ann.aux_note == ["beat", "(noise", "noise)"]
+
+    @pytest.mark.parametrize(
+        "rows, match",
+        [
+            (
+                "onset,duration,description\n0.2,0,a\n0.5,-1,b\n",
+                "Row 2 .*negative duration",
+            ),
+            ("onset,duration,description\n,1.0,a\n1.0,0,b\n", "Row 1 .*no onset"),
+            ("onset,duration,description\n0.5,,a\n,,b\n", "Row 2 .*no onset"),
+            ("onset,description\n0.5,a\n,b\n", "Row 2 .*no onset"),
+            ("onset,description\n0.5,a\n-0.5,b\n", "Row 2 .*negative onset"),
+            ("onset,duration,description\n-0.5,1,a\n", "Row 1 .*negative onset"),
+        ],
+    )
+    def test_invalid_rows(self, tmp_path, rows, match):
+        """A missing onset, or a negative onset or duration, is an error."""
+        csv_file = tmp_path / "example.csv"
+        csv_file.write_text(rows)
+
+        with pytest.raises(ValueError, match=match):
+            csv2ann(str(csv_file), fs=100, record_only=True)
+
+    @pytest.mark.parametrize(
+        "rows, sample, aux_note",
+        [
+            ("onset,description\n0.5,a\n,\n1.0,\n", [50, 100], ["a", ""]),
+            ("onset,description\n0.5,\n1.0,\n", [50, 100], ["", ""]),
+            (
+                "onset,duration,description\n0.5,0,\n1.0,2,\n",
+                [50, 100, 300],
+                ["", "(", ")"],
+            ),
+        ],
+    )
+    def test_missing_description(self, tmp_path, rows, sample, aux_note):
+        """An empty description gives an empty note, and blank rows are ignored."""
+        csv_file = tmp_path / "example.csv"
+        csv_file.write_text(rows)
+
+        csv2ann(str(csv_file), fs=100, write_dir=str(tmp_path))
+
+        ann = wfdb.read_annotations(tmp_path / "example.atr")
+        assert ann.sample.tolist() == sample
+        assert ann.aux_note == aux_note
+
     def test_sample_onsets_no_header(self, tmp_path):
         """Sample onsets are used as-is when time_onset is False."""
         csv_file = tmp_path / "example.csv"
@@ -1050,28 +1440,32 @@ class TestCsv2Ann:
 class TestWfdbToWav:
     """Tests for wfdb_to_wav."""
 
-    # 11-bit samples, and a signal with two samples per frame
-    @pytest.mark.parametrize("record_name", ["100", "test01_00s_frame"])
+    # 11-bit samples, a signal with two samples per frame, and 8-bit samples
+    @pytest.mark.parametrize("record_name", ["100", "test01_00s_frame", "3000003_0003"])
     def test_samples(self, tmp_path, record_name):
         """One 16-bit sample per frame is written for each signal (#410)."""
         wav_file = str(tmp_path / "out.wav")
         wfdb_to_wav(f"sample-data/{record_name}", output_filename=wav_file)
 
         # Samples are offset by the ADC zero and shifted to fill 16 bits
-        record = rdrecord(f"sample-data/{record_name}", physical=False)
-        shift = np.array([16 - res for res in record.adc_res])
-        expected = (record.d_signal - record.adc_zero) << shift
+        record = wfdb.read_record(
+            f"sample-data/{record_name}", layout="uniform", kind="digital"
+        )
+        metadata = record.metadata
+        shift = np.array([16 - ch.storage.adc_res for ch in metadata.channels])
+        adc_zero = [ch.storage.adc_zero for ch in metadata.channels]
+        expected = (record.signals.values - adc_zero) << shift
 
         with wave.open(wav_file, "rb") as wav:
-            assert wav.getnchannels() == record.n_sig
+            assert wav.getnchannels() == metadata.n_signals
             assert wav.getsampwidth() == 2
-            assert wav.getframerate() == record.fs
-            assert wav.getnframes() == record.sig_len
-            frames = wav.readframes(record.sig_len)
+            assert wav.getframerate() == metadata.fs
+            assert wav.getnframes() == metadata.n_frames
+            frames = wav.readframes(metadata.n_frames)
         samples = np.frombuffer(frames, dtype="<i2").reshape(expected.shape)
         np.testing.assert_array_equal(samples, expected)
 
-    @pytest.mark.parametrize("record_name", ["100", "test01_00s_frame"])
+    @pytest.mark.parametrize("record_name", ["100", "test01_00s_frame", "3000003_0003"])
     def test_write_header(self, tmp_path, monkeypatch, record_name):
         """The header written with write_header=True describes the .wav file."""
         record_path = os.path.abspath(f"sample-data/{record_name}")
@@ -1079,10 +1473,15 @@ class TestWfdbToWav:
         wfdb_to_wav(record_path, write_header=True)
 
         # Read back as one sample per frame, with the same physical values
-        record = rdrecord(record_name)
-        expected = rdrecord(record_path)
-        assert record.samps_per_frame == [1] * expected.n_sig
-        np.testing.assert_array_equal(record.p_signal, expected.p_signal)
+        record = wfdb.read_record(record_name, layout="uniform")
+        expected = wfdb.read_record(record_path, layout="uniform")
+        channels = record.metadata.channels
+        assert len(channels) == expected.metadata.n_signals
+        assert all(ch.storage.samples_per_frame == 1 for ch in channels)
+        np.testing.assert_array_equal(record.signals.values, expected.signals.values)
+        digital = wfdb.read_record(record_name, layout="uniform", kind="digital")
+        checksums = digital.signals.values.sum(axis=0) % 65536
+        assert [ch.storage.checksum % 65536 for ch in channels] == checksums.tolist()
 
     @staticmethod
     def read_wav(wav_file, n_sig):
@@ -1119,6 +1518,67 @@ class TestWfdbToWav:
         record = rdrecord("100skew")
         assert not any(record.skew)
         np.testing.assert_array_equal(record.p_signal, expected.p_signal)
+
+    def test_fractional_sampling_frequency(self, tmp_path, monkeypatch):
+        """A fractional sampling frequency is rounded in the .wav file only.
+
+        WFDB's ``mit2wav`` writes 16 Hz for drive02 (15.5 Hz), and its header
+        keeps 15.5 Hz.
+        """
+        record_path = os.path.abspath("sample-data/drive02")
+        monkeypatch.chdir(tmp_path)
+        wfdb_to_wav(record_path, sampto=1000, write_header=True)
+
+        with wave.open("drive02.wav", "rb") as wav:
+            assert wav.getframerate() == 16
+        record = wfdb.read_record("drive02", layout="uniform")
+        expected = wfdb.read_record(record_path, layout="uniform", stop=1000)
+        assert record.metadata.fs == 15.5
+        np.testing.assert_array_equal(record.signals.values, expected.signals.values)
+
+    def test_sampling_frequency_below_half_hz(self, tmp_path, monkeypatch):
+        """A sampling frequency that rounds to 0 Hz cannot be written."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "slow.hea").write_text(
+            "slow 1 0.4 2\nslow.dat 16 200 16 0 0 0 0 x\n"
+        )
+        (tmp_path / "slow.dat").write_bytes(struct.pack("<hh", 1, 2))
+        with pytest.raises(ValueError, match="rounds to 0 Hz"):
+            wfdb_to_wav("slow")
+
+    @pytest.mark.parametrize(
+        ("signal_line", "dtype", "shift"),
+        [
+            ("16", "<i2", 0),
+            ("16 200", "<i2", 0),
+            ("16 200 0", "<i2", 0),
+            ("16 200 0 0", "<i2", 0),
+            ("16 200 12", "<i2", 4),
+            ("32 200", "<i4", 0),
+            ("32 200 24 0", "<i4", 0),
+        ],
+    )
+    def test_adc_fields_omitted(self, tmp_path, monkeypatch, signal_line, dtype, shift):
+        """An unknown ADC resolution is taken from the signal format."""
+        monkeypatch.chdir(tmp_path)
+        sig = np.arange(-50, 50).reshape(-1, 1) * 3
+        (tmp_path / "short.hea").write_text(
+            f"short 1 100 100\nshort.dat {signal_line}\n"
+        )
+        (tmp_path / "short.dat").write_bytes(sig.astype(dtype).tobytes())
+        wfdb_to_wav("short", write_header=True)
+
+        np.testing.assert_array_equal(self.read_wav("short.wav", 1), sig << shift)
+        np.testing.assert_allclose(rdrecord("short").p_signal, sig / 200)
+
+    def test_rejects_samples_beyond_16_bits(self, tmp_path, monkeypatch):
+        """Values that do not fit raise an error instead of wrapping."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "wide.hea").write_text("wide 1 100 2\nwide.dat 32 200\n")
+        (tmp_path / "wide.dat").write_bytes(struct.pack("<ii", 0, 50000))
+        with pytest.raises(ValueError, match="do not fit in the 16 bits"):
+            wfdb_to_wav("wide")
+        assert not (tmp_path / "wide.wav").exists()
 
     def test_channels(self, tmp_path):
         """Only the selected channels are written."""
@@ -1164,6 +1624,56 @@ class TestWfdbToWav:
         expected = rdrecord(record_path)
         np.testing.assert_array_equal(record.p_signal, expected.p_signal)
         assert np.isnan(record.p_signal[1, 0])
+
+
+class TestReadWav:
+    """Tests for read_wav."""
+
+    @pytest.mark.parametrize(
+        ("sample_width", "frames", "expected"),
+        [
+            (
+                2,
+                np.array([[1000, -1000], [32767, -32767], [1, 31]], dtype="<i2"),
+                [[1000, -1000], [32767, -32767], [1, 31]],
+            ),
+            (
+                1,
+                np.array([[0, 128], [255, 10], [200, 129]], dtype="u1"),
+                [[-128, 0], [127, -118], [72, 1]],
+            ),
+        ],
+    )
+    def test_samples(self, tmp_path, monkeypatch, sample_width, frames, expected):
+        """The samples are returned as stored, like wav2mit reads them."""
+        monkeypatch.chdir(tmp_path)
+        with wave.open("in.wav", "wb") as wav:
+            wav.setnchannels(2)
+            wav.setsampwidth(sample_width)
+            wav.setframerate(100)
+            wav.writeframes(frames.tobytes())
+
+        record = read_wav("in.wav", delete_file=False, record_only=True)
+        assert record.sig_len == 3
+        assert record.fs == 100
+        np.testing.assert_array_equal(record.d_signal, expected)
+
+        # The same samples as a header for the .wav file gives, like wav2mit writes
+        fmt = "16" if sample_width == 2 else "80"
+        Path("in.hea").write_text(f"in 2 100 3\nin.wav {fmt}+44\nin.wav {fmt}+44\n")
+        header_read = wfdb.read_record("in", layout="uniform", kind="digital")
+        np.testing.assert_array_equal(header_read.signals.values, expected)
+
+    def test_wfdb_to_wav(self, tmp_path):
+        """The samples written by wfdb_to_wav are read back unchanged."""
+        wav_file = str(tmp_path / "out.wav")
+        wfdb_to_wav("sample-data/100", sampto=1000, output_filename=wav_file)
+
+        record = read_wav(wav_file, delete_file=False, record_only=True)
+        expected = TestWfdbToWav.expected_samples(
+            rdrecord("sample-data/100", sampto=1000, physical=False)
+        )
+        np.testing.assert_array_equal(record.d_signal, expected)
 
 
 class TestWfdbToMat:

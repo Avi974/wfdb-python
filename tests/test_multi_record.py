@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import wfdb
+from tests.test_flattened_write_preparation import assert_flattened_round_trip
 
 
 class TestMultiRecordRanges:
@@ -102,6 +103,22 @@ class TestMultiRecordRanges:
         record = wfdb.rdrecord(path, sampfrom=1000, sampto=2000, physical=False)
 
         assert record.source_segments == [("~", 0, 1000)]
+
+    @pytest.mark.parametrize("layout", ["uniform", "expanded"])
+    def test_dac_of_window_without_any_segment(self, layout):
+        """Channels of a gap have no format, and convert to missing values."""
+        record = wfdb.read_record(
+            "sample-data/multi-segment/s25047/s25047-2704-05-04-10-44",
+            kind="digital",
+            layout=layout,
+            stop=4,
+        ).to_legacy_record()
+
+        physical = record.dac(expanded=layout == "expanded")
+
+        assert record.fmt == [None] * 3
+        assert np.shape(physical) == ((4, 3) if layout == "uniform" else (3, 4))
+        assert np.isnan(physical).all()
 
     def test_flattened_fixed_ranges_cover_requested_window(self):
         """Fixed-layout segment ranges use the returned frame coordinates."""
@@ -397,6 +414,62 @@ class TestMultiRecordWriting:
             record.wrsamp(write_dir=str(tmp_path))
 
         assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("path", "sampfrom", "sampto"),
+        [
+            ("sample-data/multi-segment/p000878/p000878-2137-10-26-16-57", 3700, 3800),
+            ("sample-data/multi-segment/s00001/s00001-2896-10-09-01-56", 0, 10),
+        ],
+    )
+    @pytest.mark.parametrize("source_route", ["rdrecord", "multi_to_single"])
+    @pytest.mark.parametrize("physical", [True, False])
+    @pytest.mark.parametrize("expanded", [False, True])
+    def test_write_record_flattened_legacy_missing_channels(
+        self, tmp_path, path, sampfrom, sampto, source_route, physical, expanded
+    ):
+        """Round-trip legacy flattened records with missing channels.
+
+        Covers the legacy ``wfdb.rdrecord`` and ``MultiRecord.multi_to_single``
+        producers, which have no modern equivalent, through ``write_record``
+        and ``Record.write``.
+        """
+        if source_route == "rdrecord":
+            record = wfdb.rdrecord(
+                path,
+                sampfrom=sampfrom,
+                sampto=sampto,
+                physical=physical,
+                smooth_frames=not expanded,
+            )
+        else:
+            multi = wfdb.rdrecord(
+                path,
+                sampfrom=sampfrom,
+                sampto=sampto,
+                physical=physical,
+                smooth_frames=not expanded,
+                m2s=False,
+            )
+            record = multi.multi_to_single(physical=physical, expanded=expanded)
+
+        assert None in record.fmt
+        original = copy.deepcopy(record)
+        kind = "physical" if physical else "digital"
+        layout = "expanded" if expanded else "uniform"
+
+        local_dest = tmp_path / "local"
+        archive_dest = tmp_path / "archive.wfdb"
+        wfdb.write_record(local_dest, record)
+        record.write(archive_dest)
+
+        for dest in (local_dest, archive_dest):
+            assert_flattened_round_trip(dest, record, kind=kind, layout=layout)
+
+        assert record == original
+        assert record.source_segments == original.source_segments
+        assert record.fmt == original.fmt
+        assert record.adc_res == original.adc_res
 
     def test_segment_length_mismatch_writes_no_files(self, tmp_path):
         record = wfdb.rdrecord(self.record_path, m2s=False, physical=False)

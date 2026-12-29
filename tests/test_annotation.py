@@ -470,6 +470,48 @@ def test_rdann_fs_without_header(tmp_path):
     assert ann.fs is None
 
 
+@pytest.mark.parametrize(
+    "resolution, expected",
+    [
+        ("3.6e2", 360),
+        ("3.60E+02", 360),
+        ("3600e-1", 360),
+        (".36e3", 360),
+        ("1e999", None),
+        ("1e-999", None),
+    ],
+)
+def test_annotation_time_resolution_with_exponent(tmp_path, resolution, expected):
+    """Read the whole number and ignore resolutions that overflow or underflow."""
+    path = tmp_path / "beats.atr"
+    ann = wfdb.Annotation(
+        "beats",
+        "atr",
+        np.array([0, 360, 720]),
+        symbol=['"', "N", "N"],
+        aux_note=[f"## time resolution: {resolution}", "", ""],
+    )
+    wfdb.write_annotations(path, ann, write_fs=False)
+    ann = wfdb.read_annotations(path)
+    assert ann.fs == expected
+    assert ann.sample.tolist() == [360, 720]
+
+
+@pytest.mark.parametrize("fs", [1.25e-5, 1e-9])
+def test_small_annotation_time_resolution_round_trip(tmp_path, fs):
+    path = tmp_path / "slow.atr"
+    ann = wfdb.Annotation("slow", "atr", np.array([1]), symbol=["N"], fs=fs)
+    wfdb.write_annotations(path, ann)
+    assert wfdb.read_annotations(path).fs == fs
+
+
+@pytest.mark.parametrize("fs", [np.nan, np.inf])
+def test_nonfinite_annotation_time_resolution(tmp_path, fs):
+    ann = wfdb.Annotation("beats", "atr", np.array([1]), symbol=["N"], fs=fs)
+    with pytest.raises(ValueError, match="positive finite"):
+        wfdb.write_annotations(tmp_path / "beats.atr", ann)
+
+
 def test_rdann_fs_header_error(tmp_path, monkeypatch):
     """Errors other than a missing header are raised, not ignored."""
     wfdb.wrann("err", "atr", np.array([10, 20]), symbol=["N", "N"], write_dir=tmp_path)
@@ -725,3 +767,157 @@ def test_malformed_custom_label_definition_names_the_line(tmp_path):
         wfdb.read_annotations(path)
     with pytest.raises(ValueError, match="x3 Y"):
         wfdb.rdann(str(tmp_path / "custom"), "atr")
+
+
+@pytest.mark.parametrize("fs", [250, None])
+def test_comment_at_time_zero_is_kept(tmp_path, fs):
+    """A comment at time 0 that is not a definition is an annotation."""
+    wfdb.wrann(
+        "notes",
+        "atr",
+        np.array([0, 0, 100]),
+        symbol=['"', "+", "N"],
+        aux_note=["recording started", "(N", ""],
+        fs=fs,
+        write_dir=str(tmp_path),
+    )
+
+    modern = wfdb.read_annotations(tmp_path / "notes.atr")
+    legacy = wfdb.rdann(str(tmp_path / "notes"), "atr")
+    for annotation in (modern, legacy):
+        assert annotation.sample.tolist() == [0, 0, 100]
+        assert annotation.aux_note[:2] == ["recording started", "(N"]
+        assert annotation.fs == fs
+
+
+def test_comment_after_definitions_matches_wfdb_c():
+    """Definitions end at the first annotation that is not one.
+
+    ``rdann -r sample-data/03700181 -a gqrsh`` prints 1151 annotations, the
+    first being the comment that records the gqrs command line.
+    """
+    annotation = wfdb.read_annotations("sample-data/03700181.gqrsh")
+
+    assert annotation.fs == 500
+    assert len(annotation.sample) == 1151
+    assert annotation.sample[0] == 0
+    assert annotation.aux_note[0].rstrip("\x00") == "gqrs -H -r 03700181 -o gqrsh"
+
+
+def test_comment_at_start_of_file_is_kept():
+    """A file can start with a comment, with no definitions before it.
+
+    ``sample-data/100.qrs`` (gqrs run without ``-H``) starts with the comment
+    that records the gqrs command line. WFDB C's ``rdann`` drops it, as it
+    treats any comment at the start of a file as a definition; this is one of
+    the specification's listed differences from WFDB C.
+    """
+    annotation = wfdb.read_annotations("sample-data/100.qrs")
+
+    assert len(annotation.sample) == 2274
+    assert annotation.sample[0] == 0
+    assert annotation.symbol[0] == '"'
+    assert annotation.aux_note[0].rstrip("\x00") == "gqrs -r 100"
+
+
+def test_non_ascii_digit_does_not_start_a_definition(tmp_path):
+    """Only ASCII digits start a type number, as in WFDB C's ``isdigit``.
+
+    Without a time resolution, the comment is the first annotation, so it
+    would be read as a definition if ``²`` counted as a digit.
+    """
+    wfdb.wrann(
+        "record",
+        "atr",
+        np.array([0, 100]),
+        symbol=['"', "N"],
+        aux_note=["\u00b2 leads detached", ""],
+        write_dir=str(tmp_path),
+    )
+
+    annotation = wfdb.read_annotations(str(tmp_path / "record.atr"))
+
+    assert annotation.sample.tolist() == [0, 100]
+    assert annotation.aux_note[0] == "\u00b2 leads detached"
+
+
+def test_type_definition_outside_a_table_is_applied():
+    """A definition at time 0 applies without a table, as in WFDB C."""
+    legacy = wfdb.rdann("sample-data/12726", "wabp")
+    modern = wfdb.read_annotations("sample-data/12726.wabp")
+    for annotation in (legacy, modern):
+        assert annotation.custom_labels.values.tolist() == [[42, "CAL", "Calibration"]]
+        assert annotation.symbol.count("CAL") == 45
+        assert not any(pd.isna(symbol) for symbol in annotation.symbol[:200])
+
+
+def test_invalid_definitions_outside_a_table_are_ignored(tmp_path):
+    """Only valid definitions of types 1 to 49 apply outside a table."""
+    wfdb.wrann(
+        "loose",
+        "atr",
+        np.array([0, 0, 0, 10]),
+        symbol=['"', '"', '"', "N"],
+        aux_note=["60 Z Out of range", "42", "42 X Thing", ""],
+        write_dir=str(tmp_path),
+    )
+    annotation = wfdb.read_annotations(tmp_path / "loose.atr")
+    assert annotation.custom_labels.values.tolist() == [[42, "X", "Thing"]]
+    assert annotation.sample.tolist() == [10]
+    assert annotation.symbol == ["N"]
+
+
+def test_custom_labels_are_a_dataframe_with_only_label_store():
+    """Keeping only label_store does not change the type of custom_labels."""
+    annotation = wfdb.rdann(
+        "sample-data/12726", "wabp", return_label_elements=["label_store"]
+    )
+    assert isinstance(annotation.custom_labels, pd.DataFrame)
+    assert annotation.custom_labels.values.tolist() == [[42, "CAL", "Calibration"]]
+
+
+def test_truncated_annotation_file_names_the_file_and_byte(tmp_path):
+    """A truncated annotation file fails with one clear, named error.
+
+    Write random annotations, read them back whole, then read the same file cut
+    at every byte. A cut that happens to end on a complete annotation may still
+    read; every other cut must raise ValueError naming the file and the byte
+    where reading stopped, never the IndexError or reshape error a raw read
+    produces.
+    """
+    rng = np.random.default_rng(20261220)
+    n_ann = 12
+    sample = np.cumsum(rng.integers(1, 400, n_ann)).astype(np.int64)
+    symbols = np.array(list("NVA|+~"))[rng.integers(0, 6, n_ann)]
+    notes = [f"note {i}" if rng.random() < 0.5 else None for i in range(n_ann)]
+    record_name = "trunc"
+    wfdb.wrann(
+        record_name,
+        "atr",
+        sample,
+        symbols,
+        fs=250,
+        aux_note=notes,
+        write_dir=str(tmp_path),
+    )
+    path = tmp_path / f"{record_name}.atr"
+    raw = path.read_bytes()
+
+    whole = wfdb.read_annotations(str(path))
+    assert list(whole.sample) == list(sample)
+    assert list(whole.symbol) == list(symbols)
+    assert list(whole.aux_note) == [note or "" for note in notes]
+
+    for cut in range(1, len(raw)):
+        path.write_bytes(raw[:cut])
+        try:
+            wfdb.read_annotations(str(path))
+        except ValueError as error:
+            message = str(error)
+            assert f"{record_name}.atr" in message, message
+            offset = int(re.search(r"byte (\d+)", message).group(1))
+            # the offset is where the incomplete annotation starts, so it has
+            # to fall inside the part of the file that is still there
+            assert 0 <= offset < cut, (cut, message)
+        # Any other exception type propagates and fails the test.
+    path.write_bytes(raw)

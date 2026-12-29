@@ -1,12 +1,72 @@
 .. _migration:
 
-Migrating to WFDB-Python 6.0
+Migrating to WFDB-Python 7.0
 ============================
 
 WFDB-Python now has readable names for its functions, arguments and
 attributes, alongside the names inherited from the WFDB C tools. This page
-maps the older names to the newer ones and lists the differences that matter
-when switching.
+lists the changes that can break existing code in 7.0 and 6.0, maps the older
+names to the newer ones, and lists the differences that matter when
+switching.
+
+Upgrading from 6.x to 7.0
+-------------------------
+
+WFDB-Python 7.0 follows version 2.0.0 of the WFDB specification. These
+changes can break code written for 6.x:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - Change
+     - What to do
+   * - ``physionet``, ``aiohttp`` and ``matplotlib`` are no longer installed
+       with ``wfdb``. A function that needs one of them raises an
+       ``ImportError`` that names the extra to install.
+     - Install ``wfdb[cloud]`` to read ``physionet://`` URIs and HTTP URLs
+       and to download from PhysioNet, ``wfdb[plot]`` to plot, or
+       ``wfdb[all]`` for the same packages as before.
+   * - Header comments keep the space after the ``#``, as the specification
+       says, so ``# Age: 63`` gives ``" Age: 63"`` rather than
+       ``"Age: 63"``.
+     - Call ``strip()`` on a comment before matching its start, such as
+       ``comment.strip().startswith("<age>")``.
+   * - ``read_wav`` returns the samples of a .wav file as stored, as
+       ``wav2mit`` does. It used to divide 16-bit samples by 32.
+     - Expect ``d_signal`` of a 16-bit file to be 32 times larger than
+       before.
+   * - ``rdrecord`` and ``rdsamp`` raise ``ValueError`` when ``channels`` or
+       ``channel_names`` selects the same channel more than once.
+       Multi-segment records used to return the repeated channels.
+     - Select each channel once, and index the columns of the returned
+       signals to repeat one.
+   * - The writers reject record and segment names that are longer than 50
+       characters, contain characters other than ASCII letters, digits,
+       underscores and hyphens, or start with a hyphen. ``wrsamp`` and
+       ``Record.wrsamp`` also reject empty units, ADC gains that are infinite
+       or NaN, and comments that contain tabs or line breaks.
+     - Rename such records, and remove tabs and line breaks from comments.
+   * - Checksums are written as signed 16-bit numbers (-32768 to 32767), as
+       WFDB C writes them, rather than 0 to 65535.
+     - Compare checksums modulo 65536, as WFDB C and WFDB Python do. Files
+       written before still read without checksum errors.
+   * - ``processing.sigavg`` is deprecated, and emits a
+       ``DeprecationWarning``.
+     - Use ``processing.average_beats`` (see `Averaging beats`_).
+   * - The internal read and write steps of ``Record`` and ``MultiRecord``
+       have leading-underscore names. Their former names emit a
+       ``DeprecationWarning``.
+     - Use the public methods, such as ``write``, ``wrheader`` or
+       ``calc_checksum``, or the newer functions.
+
+Header files written with ``header_encoding="json"`` can only be read by
+software that follows version 2.0.0 of the specification. WFDB-Python 6.x and
+WFDB C 10.7 do not read them, so keep the default classic headers for records
+that older software needs to read.
+
+Upgrading from 5.x to 6.0
+-------------------------
 
 The 6.0 release changes the recently introduced selected-record API:
 
@@ -37,10 +97,9 @@ The older names keep working, so you can switch one call at a time. Calling a
 legacy function, such as ``rdrecord`` or ``Record.wrsamp``, emits a
 ``DeprecationWarning`` that names its replacement. Python shows these
 warnings in scripts, notebooks and test suites, but not by default when the
-call comes from another installed package. The legacy names will remain
-available in 6.0; their eventual removal has not been scheduled. Names whose
-replacement does not yet cover every
-use do not warn: ``rdheader``, the module-level ``wrsamp`` and ``wrann``,
+call comes from another installed package. The legacy names remain
+available, and their removal has not been scheduled. Names whose replacement
+does not yet cover every use do not warn: ``rdheader``, the module-level ``wrsamp`` and ``wrann``,
 ``mrgann``, ``dl_files`` and ``MultiRecord.wrsamp``. Nor do the legacy
 attribute and argument names. Legacy readers still accept ``pn_dir`` with a
 ``FutureWarning``; newer readers require a complete path or URI (see
@@ -256,6 +315,11 @@ Functions
    * - ``processing.Comparitor``
      - ``processing.Comparator``
      - The same class under its corrected spelling.
+   * - ``processing.sigavg``
+     - ``processing.average_beats(record, annotations)``
+     - Averages a record and annotations that are already in memory, and
+       returns an ``AverageBeat`` for each channel. See
+       `Averaging beats`_.
 
 ``dl_files`` has no newer name. To download a whole PhysioNet project,
 including files other than WFDB records, use ``physionet.download``.
@@ -356,6 +420,59 @@ both ``Record`` and ``MultiRecord``, have ``source_header``,
 read. A ``MultiRecord`` also has ``segment_views``, but not ``metadata``.
 
 
+Legacy Record objects
+---------------------
+
+``rdrecord`` and ``rdheader`` return a mutable ``Record`` or ``MultiRecord``,
+whose fields can be assigned directly. Prefer ``read_record`` and the
+``RecordData`` methods for new code; these notes are for code that still uses
+the mutable objects.
+
+A ``Record`` can hold physical and digital arrays at the same time
+(``p_signal``, ``d_signal``, ``e_p_signal`` and ``e_d_signal``). They are
+independent: editing one does not update the others. ``wrsamp(expanded=False)``
+writes ``d_signal`` if it is present, and otherwise converts ``p_signal``;
+``wrsamp(expanded=True)`` uses ``e_d_signal`` before ``e_p_signal``. So if you
+edit physical values after loading a digital array, refresh the digital array
+before writing:
+
+.. code-block:: python
+
+    record = wfdb.rdrecord("sample-data/100", sampto=10)
+    record.d_signal = record.adc()
+    record.p_signal[0, 0] = 0.0
+    record.set_d_features(do_adc=True)
+    record.wrsamp(write_dir="output")
+
+For expanded values, call ``set_d_features(do_adc=True, expanded=True)`` and
+``wrsamp(expanded=True)``. ``to_dataframe()`` uses the first array present, in
+the order ``p_signal``, ``d_signal``, ``e_p_signal``, ``e_d_signal``, and keeps
+the format's missing-sample marker in digital values.
+
+The array that is written must agree with ``n_sig`` and the per-channel
+fields. If you remove channels from it, select the same channels when reading,
+or update the fields too. ``wrsamp`` also needs ``n_sig`` to be set, whereas
+``write_record`` and ``Record.write`` work it out from the array. Writing a
+flattened multi-segment ``Record`` can change signal formats that cannot be
+combined to format 32.
+
+``wrsamp`` raises ``IndexError``, without a warning, for values outside the
+range of the format (for format 212, -2048 to 2047). Unlike the newer writers,
+it accepts digital -2048 in format 212, which then reads back as a missing
+sample. The ``fields`` dictionary returned by ``rdsamp`` cannot be passed to
+``wrsamp``, because it holds fields such as ``sig_len`` that ``wrsamp`` does
+not take, and it does not keep the signal formats.
+
+``RecordData.to_legacy_record()`` converts a ``RecordData`` to a ``Record`` by
+copying its values, which can be slow for a large record. A ``Record`` from
+``rdrecord`` has ``metadata``, an immutable snapshot of its current fields,
+and the same ``source_header``, ``source_signal_header`` and
+``source_selection`` as a ``RecordData``. These are ``None`` for a record built
+in memory, read with ``rdheader``, or restored from a pickle. A
+``MultiRecord`` has ``segment_views``, a snapshot of its ``seg_name`` and
+``seg_len`` lists, which is ``None`` while those lists are incomplete.
+
+
 Annotation attributes
 ---------------------
 
@@ -417,6 +534,60 @@ Processing functions accept the newer argument names alongside the older ones.
    * - ``sig_len``
      - ``n_samples``, ``n_frames``
      - ``compute_hr``, ``bxb``
+   * - ``sampfrom``, ``sampto``
+     - ``start``, ``stop``
+     - ``XQRS.detect``, ``xqrs_detect``. ``stop=None``, the default, is the
+       end of the signal, as ``sampto="end"`` is.
+
+
+Averaging beats
+---------------
+
+``processing.sigavg`` reads the record and the annotations itself. For
+``processing.average_beats``, read them first:
+
+.. code-block:: python
+
+    # Legacy API
+    from wfdb.processing import sigavg
+
+    table = sigavg("sample-data/100", "atr", stop_range=0.1, return_df=True)
+
+.. code-block:: python
+
+    # Newer API
+    import wfdb
+    from wfdb.processing import average_beats
+
+    record = wfdb.read_record("sample-data/100", layout="uniform")
+    annotations = wfdb.read_annotations("sample-data/100.atr")
+    beats = average_beats(record, annotations, stop=0.1)
+    beats["MLII"].times, beats["MLII"].average
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - ``sigavg``
+     - ``average_beats``
+   * - ``pn_dir``
+     - Pass a ``physionet://`` path to the readers (see `Remote sources`_).
+   * - ``start_time``, ``stop_time``
+     - Read the part of the record with ``start`` and ``stop``, in samples.
+       With a later ``start``, read the annotations with the same ``start``
+       and ``relative_samples=True``.
+   * - ``start_range``, ``stop_range``
+     - ``start``, ``stop``. The window includes both ends, whereas
+       ``sigavg`` leaves out the sample at ``stop_range``.
+   * - ``ann_type``
+     - ``labels``. The default ``None`` selects all beats, as
+       ``ann_type="all"`` does.
+   * - ``return_df``, ``verbose``
+     - No printed output or table. Each ``AverageBeat`` holds the times, the
+       average, the number of beats and the units of one channel.
+
+``average_beats`` leaves out samples that are missing or outside the record,
+whereas ``sigavg`` counts those outside the record as zero.
 
 
 Remote sources
@@ -440,6 +611,13 @@ Put the source in the path instead:
    * - ``set_db_index_url(url)`` with ``pn_dir``
      - A complete HTTP URL, such as
        ``read_record("https://mirror.example.org/mitdb/100", layout="uniform")``
+
+When ``pn_dir`` has no version, the latest version is looked up on PhysioNet
+once per database and used until the program ends, and the warning suggests
+``latest``. If the database index URL has been changed with
+``set_db_index_url``, legacy calls read from that server, but a lookup of the
+latest version still asks PhysioNet, so give a version, or use a complete
+HTTP URL.
 
 See :ref:`reading-from-physionet` and :ref:`reading-from-custom-http-server`.
 Cloud storage URIs such as ``s3://`` and local ``.wfdb`` archives work the

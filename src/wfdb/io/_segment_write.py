@@ -6,7 +6,9 @@ import datetime
 import os
 import re
 import tempfile
+import typing
 import warnings
+from collections.abc import Mapping
 
 from wfdb._warnings import _caller_stacklevel
 from wfdb.io import _header
@@ -15,8 +17,15 @@ from wfdb.io._coreio import _fsspec_open, _join_path, _split_path
 from wfdb.io._read_model import _adjust_time
 from wfdb.io._record_data_edits import _replace_record_metadata
 from wfdb.io.archive import WFDBArchive, is_archive_path
-from wfdb.io.record import _move_files_into_place
+from wfdb.io.record import (
+    _check_annotation_positions,
+    _check_annotations_to_write,
+    _move_files_into_place,
+)
 from wfdb.io.segment_values import SegmentedRecordData
+
+if typing.TYPE_CHECKING:
+    from wfdb.io.annotation import Annotation
 
 
 def _validate_selected_segments(data: SegmentedRecordData) -> None:
@@ -137,7 +146,58 @@ def _record_fields(name, data, *, segment_count, frame_count, date, time, commen
     }
 
 
-def _write_layout_header(staging, name, data, date, time):
+def _layout_signal_line(name, adc_gain, baseline, units, samples_per_frame):
+    """Return a layout-segment signal line, which has no signal file."""
+    # The name can only follow the ADC resolution, ADC zero, initial value,
+    # checksum and block size. Zero means each of these is not given.
+    return _header._ParsedSignalLine(
+        file_name="~",
+        fmt="0",
+        samps_per_frame=samples_per_frame,
+        skew=None,
+        byte_offset=None,
+        adc_gain=adc_gain,
+        baseline=baseline,
+        units=units,
+        adc_res=0,
+        adc_zero=0,
+        init_value=0,
+        checksum=0,
+        block_size=0,
+        sig_name=name,
+    )
+
+
+def _write_layout_lines(staging, name, fields, signals, header_encoding="classic"):
+    """Write a variable-layout header from its record fields and signal lines."""
+    fields_to_write = _header._select_record_header_fields(fields, multi_segment=False)
+    everything = list(range(len(signals)))
+    channel_fields = {
+        key: everything
+        for key in (
+            "file_name",
+            "fmt",
+            "adc_gain",
+            "baseline",
+            "units",
+            "adc_res",
+            "adc_zero",
+            "init_value",
+            "checksum",
+            "block_size",
+            "sig_name",
+        )
+    }
+    channel_fields["samps_per_frame"] = [
+        index for index, signal in enumerate(signals) if signal.samps_per_frame != 1
+    ]
+    lines = _header._serialize_single_header_lines(
+        fields, signals, fields_to_write, channel_fields
+    )
+    _header._write_header_lines(name, lines, staging, None, header_encoding)
+
+
+def _write_layout_header(staging, name, data, date, time, header_encoding):
     """Write a selected variable-layout header from explicit channel fields."""
     fields = _record_fields(
         name,
@@ -152,38 +212,18 @@ def _write_layout_header(staging, name, data, date, time):
     for channel, source_index in enumerate(data.source_selection.channels):
         source = data.channel_header.signals[source_index]
         signals.append(
-            _header._ParsedSignalLine(
-                file_name="~",
-                fmt="0",
-                samps_per_frame=data.metadata.samples_per_frame[channel],
-                skew=None,
-                byte_offset=None,
-                adc_gain=source.adc_gain or 200,
-                baseline=source.baseline if source.baseline is not None else 0,
-                units=source.units or "mV",
-                adc_res=None,
-                adc_zero=None,
-                init_value=None,
-                checksum=None,
-                block_size=None,
-                sig_name=data.metadata.channel_names[channel],
+            _layout_signal_line(
+                data.metadata.channel_names[channel],
+                source.adc_gain or 200,
+                source.baseline if source.baseline is not None else 0,
+                source.units or "mV",
+                data.metadata.samples_per_frame[channel],
             )
         )
-    fields_to_write = _header._select_record_header_fields(fields, multi_segment=False)
-    channel_fields = {
-        key: list(range(data.metadata.n_signals))
-        for key in ("file_name", "fmt", "adc_gain", "baseline", "units", "sig_name")
-    }
-    channel_fields["samps_per_frame"] = [
-        index for index, spf in enumerate(data.metadata.samples_per_frame) if spf != 1
-    ]
-    lines = _header._serialize_single_header_lines(
-        fields, signals, fields_to_write, channel_fields
-    )
-    _header._write_header_lines(name, lines, staging, None)
+    _write_layout_lines(staging, name, fields, signals, header_encoding)
 
 
-def _write_master_header(staging, name, data, segments, date, time):
+def _write_master_header(staging, name, data, segments, date, time, header_encoding):
     """Write the output master header using selected, not source, metadata."""
     fields = _record_fields(
         name,
@@ -198,11 +238,24 @@ def _write_master_header(staging, name, data, segments, date, time):
     lines = _header._serialize_multi_header_lines(fields, segments, fields_to_write)
     # The older multi-header serializer omits this closing parenthesis.
     lines[0] = _header._record_header_line(fields, fields_to_write, close_counter=True)
-    _header._write_header_lines(name, lines, staging, None)
+    _header._write_header_lines(name, lines, staging, None, header_encoding)
 
 
-def _write_staged_files(staging, name, data, signal_alignment, formats):
-    """Encode every segment, then its layout and master headers in staging."""
+def _write_staged_files(
+    staging,
+    name,
+    data,
+    signal_alignment,
+    formats,
+    header_encoding,
+    checked_annotations=(),
+):
+    """Encode annotations, segments, then layout and master headers in staging."""
+    if checked_annotations:
+        from wfdb.io.annotation import write_annotations
+
+        for annotator, annotation in checked_annotations:
+            write_annotations(os.path.join(staging, f"{name}.{annotator}"), annotation)
     date, time = _selected_master_time(data)
     width = max(4, len(str(len(data.segments))))
     output_segments = []
@@ -231,12 +284,15 @@ def _write_staged_files(staging, name, data, signal_alignment, formats):
             os.path.join(staging, segment_name),
             signal_alignment=signal_alignment,
             formats=_segment_formats(data, formats, current),
+            header_encoding=header_encoding,
         )
     if data.layout == "variable":
         layout_name = f"{name}_layout"
-        _write_layout_header(staging, layout_name, data, date, time)
+        _write_layout_header(staging, layout_name, data, date, time, header_encoding)
         output_segments.insert(0, (layout_name, 0))
-    _write_master_header(staging, name, data, output_segments, date, time)
+    _write_master_header(
+        staging, name, data, output_segments, date, time, header_encoding
+    )
 
 
 def _warn_overwrites(directory, names):
@@ -259,7 +315,13 @@ def _warn_overwrites(directory, names):
 
 
 def write_segments(
-    path, data: SegmentedRecordData, *, signal_alignment=None, formats=None
+    path: str | os.PathLike[str],
+    data: SegmentedRecordData,
+    *,
+    signal_alignment: str | None = None,
+    formats: str | tuple[str, ...] | list[str] | None = None,
+    annotations: Mapping[str, Annotation] | None = None,
+    header_encoding: str = "classic",
 ) -> None:
     """Write a selected segmented view under a new multi-segment record name.
 
@@ -282,6 +344,17 @@ def write_segments(
         channel in master order. Each segment receives the formats of the
         channels it contains. Required when a source format cannot be
         written or loaded segments do not establish one format.
+    annotations : mapping of str to Annotation, optional
+        Annotation files to write with the record, by annotator name, such as
+        ``{"atr": annotation}``. Each is written as a file named after the
+        record with the annotator as its extension, such as ``100.atr``: in
+        the archive for a ``.wfdb`` path, or next to the master header
+        otherwise. Sample numbers must be relative to the start of the
+        written record (the window's start for a selected window, including
+        any leading gaps): read the annotations of a selection with
+        ``relative_samples=True``.
+    header_encoding : {"classic", "json"}, optional
+        The encoding of every header file written.
 
     Raises
     ------
@@ -293,8 +366,10 @@ def write_segments(
         raise TypeError("data must be a SegmentedRecordData")
     if signal_alignment not in (None, "aligned", "raw"):
         raise ValueError("signal_alignment must be 'aligned' or 'raw'")
+    _header._check_header_encoding(header_encoding)
     _validate_selected_segments(data)
     formats = _master_formats(data, formats)
+    checked_annotations = _check_annotations_to_write(annotations)
     destination = os.fspath(path)
     archive = is_archive_path(destination)
     if archive and is_cloud_path(destination):
@@ -308,9 +383,19 @@ def write_segments(
             "and underscores"
         )
     check_cloud_write(directory, destination if archive else None)
+    if checked_annotations:
+        _check_annotation_positions(checked_annotations, data.n_frames)
     if archive:
         with tempfile.TemporaryDirectory(prefix="wfdb-segments-") as staging:
-            _write_staged_files(staging, name, data, signal_alignment, formats)
+            _write_staged_files(
+                staging,
+                name,
+                data,
+                signal_alignment,
+                formats,
+                header_encoding,
+                checked_annotations,
+            )
             if os.path.exists(destination):
                 warnings.warn(
                     f"Writing segmented record replaces {destination!r}",
@@ -322,13 +407,29 @@ def write_segments(
                         output.write(file_name, source.read())
     elif is_cloud_path(directory):
         with staged_cloud_write(directory, f"{name}.hea") as staging:
-            _write_staged_files(staging, name, data, signal_alignment, formats)
+            _write_staged_files(
+                staging,
+                name,
+                data,
+                signal_alignment,
+                formats,
+                header_encoding,
+                checked_annotations,
+            )
             _warn_overwrites(directory, os.listdir(staging))
     else:
         directory = directory or os.curdir
         with tempfile.TemporaryDirectory(
             dir=directory, prefix=".wfdb-segments-"
         ) as staging:
-            _write_staged_files(staging, name, data, signal_alignment, formats)
+            _write_staged_files(
+                staging,
+                name,
+                data,
+                signal_alignment,
+                formats,
+                header_encoding,
+                checked_annotations,
+            )
             _warn_overwrites(directory, os.listdir(staging))
             _move_files_into_place(staging, directory)

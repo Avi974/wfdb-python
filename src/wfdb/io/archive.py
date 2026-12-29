@@ -67,6 +67,11 @@ class WFDBArchive:
     archive in write mode that is discarded without being closed is not
     saved, and its temporary file is removed.
 
+    To write a record to an archive, pass a ``.wfdb`` path to
+    ``wfdb.write_signals`` or ``wfdb.write_record``, which can also add the
+    record's annotations. Use this class to look inside an archive, or to
+    add other files to one.
+
     Parameters
     ----------
     path : str or os.PathLike
@@ -83,9 +88,11 @@ class WFDBArchive:
     >>> import wfdb
     >>> from wfdb.io.archive import WFDBArchive
     >>> signal = np.array([[0.0], [0.1]])
-    >>> with WFDBArchive("record.wfdb", mode="w") as archive:
-    ...     wfdb.wrsamp("record", fs=250, units=["mV"], sig_name=["I"],
-    ...                 p_signal=signal, fmt=["16"], wfdb_archive=archive)
+    >>> wfdb.write_signals("record.wfdb", signal, fs=250, kind="physical",
+    ...                    formats="16", channel_names=["I"], units=["mV"])
+    >>> with WFDBArchive("record.wfdb") as archive:
+    ...     archive.namelist()
+    ['record.hea', 'record.dat']
 
     """
 
@@ -456,12 +463,26 @@ def _segment_header_names(header_content):
     This includes the layout header of a multi-segment header. A single-segment header
     lists no segments.
     """
+    if header._is_json_header(header_content):
+        return _json_segment_header_names(header_content)
     header_lines, _ = header.parse_header_content(header_content)
     if not header_lines or "/" not in header_lines[0].split()[0]:
         return set()
     names = {line.split()[0] for line in header_lines[1:]}
     names.discard("~")
     return {name + ".hea" for name in names}
+
+
+def _json_segment_header_names(header_content):
+    """Return the header file names of the segments listed in a JSON header."""
+    from wfdb.io import _header
+
+    try:
+        parsed = _header._parse_header_fields(header_content)
+    except header.HeaderSyntaxError:
+        return set()
+    segments = getattr(parsed, "segments", ())
+    return {segment.seg_name + ".hea" for segment in segments} - {"~.hea"}
 
 
 def _main_header(headers):
@@ -559,8 +580,8 @@ def create_archive(file_paths, archive_path):
     >>> import wfdb
     >>> from wfdb.io.archive import create_archive
     >>> signal = np.array([[0.0], [0.1]])
-    >>> wfdb.wrsamp("100", fs=250, units=["mV"], sig_name=["I"],
-    ...             p_signal=signal, fmt=["16"])
+    >>> wfdb.write_signals("100", signal, fs=250, kind="physical",
+    ...                    formats="16", channel_names=["I"], units=["mV"])
     >>> create_archive(["100.hea", "100.dat"], "100.wfdb")
 
     """
